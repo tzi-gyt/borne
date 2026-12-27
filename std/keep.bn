@@ -1,0 +1,32 @@
+// Borne: durable memory. The `keep var` variables, laid out in a buffer, then read back.
+// The compiler writes the keep_save_ and keep_load_ functions from the types; these complete them.
+const KEEP_MAX = 65536
+var keep_buf: [KEEP_MAX]u8 = zero
+var keep_at: 0..=KEEP_MAX = 0
+var keep_end: 0..=KEEP_MAX = 0
+
+fn keep_put_(v: u64, n: 1..=8) {
+    for i in 0..n { if keep_at < KEEP_MAX {
+        keep_buf[keep_at] = wrap(v >> (i * 8))
+        keep_at += 1
+    } }
+}
+fn keep_get_(n: 1..=8) -> u64 {
+    var v: u64 = 0
+    for i in 0..n { if keep_at < keep_end and keep_at < KEEP_MAX {
+        v = v | wrap(keep_buf[keep_at] << (i * 8), u64)
+        keep_at += 1
+    } }
+    return v
+}
+// Variable of identity id and size bytes: looks for it in what was read back. True if it is there with the same size.
+fn keep_seek_(id: u64, size: nat) -> bool {
+    keep_at = 0
+    while keep_at + 12 <= keep_end {
+        let found_ = keep_get_(8) == id
+        let n = keep_get_(4)
+        if found_ { return n == size and keep_at + size <= keep_end }
+        keep_at = clamp(keep_at + n)
+    }
+    return false
+}

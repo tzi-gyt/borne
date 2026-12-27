@@ -1,0 +1,18 @@
+// The studio library: draw, play, wait. A canvas of 400 x 300, colours 0xRRGGBB.
+const WIDTH = 400
+const HEIGHT = 300
+enum Button { Left, Right, Up, Down, Space, Enter }
+extern fn clear_screen(color: u32)
+extern fn draw_pixel(x: i64, y: i64, color: u32)
+extern fn draw_rect(x: i64, y: i64, w: i64, h: i64, color: u32)
+extern fn draw_disc(x: i64, y: i64, r: i64, color: u32)
+extern fn draw_line(x0: i64, y0: i64, x1: i64, y1: i64, color: u32)
+extern fn draw_text(x: i64, y: i64, s: []u8, color: u32)
+extern fn next_frame()
+extern fn key_down(k: Button) -> bool
+extern fn mouse_x() -> 0..400
+extern fn mouse_y() -> 0..300
+extern fn mouse_down() -> bool
+extern fn random(n: 1..=4294967295) -> u32
+extern fn millis() -> nat
+extern fn sleep(ms: 0..=60000)

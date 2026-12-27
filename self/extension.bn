@@ -1,0 +1,74 @@
+// The BorneOS extension library: programs attached to system events.
+// An extension defines one or more of these functions. The system refuses one whose duration or memory is not proven.
+//   fn on_connect(c: Connection) -> Verdict     before reaching a site
+//   fn on_packet(p: Packet) -> Verdict          each packet, received or sent
+//   fn on_key(k: Keypress) -> Verdict           each key
+//   fn on_file(a: FileAction) -> Verdict        before writing or deleting a file
+//   fn on_second(second: nat)                   each second
+//   fn on_window(w: Window) -> Place            where to put a window (as_is(w): leave it)
+//   fn on_draw(d: Drawing)                      after each displayed frame
+// Its outputs: the answer, show(), tell(), a chart (measure or bar), and its `keep var` variables, reloaded at startup.
+// What you type and the names of your files can influence neither the network nor the windows: proven, or refused.
+enum Verdict { Allow, Block }
+enum Action { Write, Delete }
+struct Connection { site: Text, page: Text, other_site: bool, second: nat }
+struct Packet { incoming: bool, protocol: u8, address: u32, port: u16, size: u16, second: nat }
+struct Keypress { code: u8, ctrl: bool, second: nat }          // code: a letter, 8 backspace, 10 enter, 0 any other key
+struct FileAction { name: Text, kind: Action, size: 0..=16384, second: nat }
+struct Window { app: 0..16, rank: 0..16, count: 0..=16, front: bool, x: 0..=4096, y: 0..=4096, w: 0..=4096, h: 0..=4096, room_w: 0..=4096, room_h: 0..=4096 }
+struct Place { x: 0..=4096, y: 0..=4096, w: 0..=4096, h: 0..=4096 }          // in the free area: 0, 0 is the top left
+struct Drawing { micros: u32, points: u32, windows: 0..=16 }
+struct Row { label: str, value: u64 }
+const ROWS = 8
+var board_: [ROWS]Row = [Row(label: "", value: 0) repeat ROWS]
+var told_: Text = zero
+var verdict_: u8 = 0
+var ev_connect_: Connection = zero
+var ev_packet_: Packet = zero
+var ev_key_: Keypress = zero
+var ev_file_: FileAction = zero
+var ev_second_: nat = 0
+var ev_window_: Window = zero
+var ev_draw_: Drawing = zero
+var place_: Place = zero
+const BARS = 32
+var bars_: [BARS]u64 = zero
+var bars_kind_: 0..=2 = 0                  // 1: powers of two, 2: free bars
+var bars_title_: str = ""
+
+fn show(row: 0..ROWS, label: str, value: u64) { board_[row] = Row(label: label, value: value) }
+fn tell(t: Text) { told_ = t }
+// Files v in a chart by powers of two: how many times 1, 2 to 3, 4 to 7, 8 to 15... were seen
+fn measure(title: str, v: u64) {
+    var i: 0..BARS = 0
+    for k in 0..BARS - 1 { if v >> k > 0 { i = k + 1 } }
+    bars_[i] = clamp(bars_[i] + 1)
+    bars_kind_ = 1
+    bars_title_ = title
+}
+fn bar(title: str, i: 0..BARS, v: u64) {
+    bars_[i] = v
+    bars_kind_ = 2
+    bars_title_ = title
+}
+fn as_is(w: Window) -> Place { return Place(x: w.x, y: w.y, w: w.w, h: w.h) }
+fn same(t: Text, s: str) -> bool within 240 { return t.buf[0..t.len] == s }
+fn ends(t: Text, s: str) -> bool within 32 {
+    if s.len > 32 or s.len > t.len { return false }
+    return t.buf[t.len - s.len..t.len] == s
+}
+fn has(t: Text, s: str) -> bool within 8000 {
+    if s.len > 32 { return false }
+    for i in 0..t.len {
+        let end = i + s.len
+        if end > t.len { return false }
+        if t.buf[i..end] == s { return true }
+    }
+    return false
+}
+// Site s itself, or one of its subdomains.
+fn is_site(t: Text, s: str) -> bool within 300 {
+    if same(t, s) { return true }
+    if s.len >= t.len or not ends(t, s) { return false }
+    return t.buf[t.len - s.len - 1] == '.'
+}

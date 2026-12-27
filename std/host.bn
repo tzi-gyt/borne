@@ -1,0 +1,63 @@
+// Borne: running on a host system (Linux, macOS, Windows). Output, clock.
+import "core.bn"
+
+extern fn write_fd(fd: i32, buf: []u8) -> i64
+extern fn read_fd(fd: i32, mut buf: []u8) -> i64
+extern fn host_clock() -> i64
+extern fn host_opaque(x: u64) -> u64
+extern fn _exit(code: i32) -> never
+
+var out_buf: [4096]u8 = zero
+var out_len: 0..=4096 = 0
+
+trusted fn flush() {
+    _ = write_fd(1, out_buf[0..out_len])
+    out_len = 0
+}
+
+fn print_str(s: []u8) {
+    for c in s {
+        if out_len >= 4096 { flush() }
+        if out_len < 4096 {
+            out_buf[out_len] = c
+            out_len += 1
+        }
+    }
+}
+
+fn print_nat(v: u64) {
+    var t: Text = zero
+    text_nat(mut t, v)
+    print_str(t.buf[0..t.len])
+}
+
+fn print_int(v: i64) {
+    var t: Text = zero
+    text_int(mut t, v)
+    print_str(t.buf[0..t.len])
+}
+
+fn print_f64(v: f64) {
+    var t: Text = zero
+    text_f64(mut t, v)
+    print_str(t.buf[0..t.len])
+}
+
+fn print_bool(b: bool) { print_str(if b { "true" } else { "false" }) }
+
+fn print_end() { print_str("\n") }
+
+trusted fn exit(code: 0..256) -> never {
+    flush()
+    _exit(code)
+}
+
+// Reads standard input; returns the number of bytes read (0 = end).
+trusted fn read_input(mut buf: []u8) -> nat {
+    return clamp(read_fd(0, mut buf))
+}
+
+trusted fn clock_ns() -> nat { return clamp(host_clock()) }
+
+// An identity the optimiser cannot see through: for honest performance measurements.
+trusted fn black_box(x: u64) -> u64 { return host_opaque(x) }

@@ -1,0 +1,11 @@
+// Two files, one program. Set a breakpoint (F9), then press F5.
+import "tools.bn"
+
+fn main() {
+    var notes: [8]u32 = zero
+    for i in 0..8 { notes[i] = random(100) }
+    print("before: {notes[0]} {notes[1]} {notes[2]} {notes[3]} {notes[4]} {notes[5]} {notes[6]} {notes[7]}")
+    sort(mut notes)
+    print("after: {notes[0]} {notes[1]} {notes[2]} {notes[3]} {notes[4]} {notes[5]} {notes[6]} {notes[7]}")
+    print(if is_sorted(notes) { "sorted" } else { "not sorted" })
+}

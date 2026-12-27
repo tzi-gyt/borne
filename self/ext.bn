@@ -1,0 +1,440 @@
+// Borne in Borne: extensions, small programs attached to system events.
+// Before accepting one, its duration (instructions per event) and its memory are proven, then it is translated to machine code.
+// Each lives in its own areas: memory, code, state. One that faults is switched off.
+const EXT_LIB = embed("self/extension.bn")
+const PLUGS = 4                            // active extensions at most
+const TRIAL = 4                            // one more slot, for the dry run
+const XSLOTS = 5
+const XCELLS = 16384
+const XCODE = 65536
+const XPCS = 4096
+const XCALLS = 128
+const XSTACK = 2048
+const HOOKS = 7
+const H_CONNECT = 0
+const H_PACKET = 1
+const H_KEY = 2
+const H_FILE = 3
+const H_SECOND = 4
+const H_WINDOW = 5
+const H_DRAW = 6
+const HOOK_NAME: [HOOKS]str = ["on_connect", "on_packet", "on_key", "on_file", "on_second", "on_window", "on_draw"]
+const HOOK_START: [HOOKS]str = ["start_connect_", "start_packet_", "start_key_", "start_file_", "start_second_", "start_window_", "start_draw_"]
+const HOOK_EVENT: [HOOKS]str = ["ev_connect_", "ev_packet_", "ev_key_", "ev_file_", "ev_second_", "ev_window_", "ev_draw_"]
+const HOOK_SHAPE: [HOOKS]str = ["fn on_connect(c: Connection) -> Verdict", "fn on_packet(p: Packet) -> Verdict", "fn on_key(k: Keypress) -> Verdict", "fn on_file(a: FileAction) -> Verdict", "fn on_second(second: nat)", "fn on_window(w: Window) -> Place", "fn on_draw(d: Drawing)"]
+const KEEP_FILE = 16000
+const BARS_N = 32
+const WORK_MAX: [HOOKS]u64 = [400000, 20000, 50000, 400000, 1000000, 20000, 20000]     // instructions per event
+// Areas reachable by extension code: sizes are multiples of a page
+var xmem: [XSLOTS][XCELLS]u64 = zero
+var xcode: [XSLOTS][XCODE]u8 = zero
+var xret: [XSLOTS][XPCS]u32 = zero
+var xctx: [XSLOTS][512]u64 = zero
+var xcalls: [XCALLS][4]u64 = zero
+var xst: [XSTACK]i128 = zero
+
+struct Hook { on: bool, go: 0..XCODE, frame: 0..=XCELLS, event: 0..=XCELLS, work: u64 }
+struct Ext {
+    on: bool
+    hooks: [HOOKS]Hook
+    enter: 0..XCODE
+    data: 0..=XCELLS                       // cells used by the data
+    cells: 0..=XCELLS                      // and by the calls, at most
+    size: 0..=XCODE
+    board: 0..=XCELLS
+    told: 0..=XCELLS
+    verdict: 0..=XCELLS
+    placed: 0..=XCELLS
+    bars: 0..=XCELLS
+    kind: 0..=XCELLS
+    title: 0..=XCELLS
+    proofs: u32
+    keep: Keep                             // what survives a restart
+}
+var exts: [XSLOTS]Ext = zero
+var ext_why: Text = zero                   // why the last extension was refused
+var ext_why_at: At = 0
+
+// ---------------------------------------------------------------- reading: which functions are attached?
+var hook_seen: [HOOKS]bool = zero
+var hook_line: [HOOKS]At = zero            // calls appended to the program
+var hook_mod: 0..=10 = 10
+fn module_uses(s: []u8) -> bool {          // import "extension.bn" at the start of a line
+    let want = "import \"extension.bn\""
+    var fresh_ = true
+    for i in 0..s.len {
+        if fresh_ and i + want.len <= s.len { if bytes_equal(s[i..i + want.len], want) { return true } }
+        fresh_ = s[i] == '\n'
+    }
+    return false
+}
+fn starts_at(at_: 0..=SRC, s: []u8) -> bool {
+    if at_ + s.len > SRC { return false }
+    return bytes_equal(bsrc[at_..at_ + s.len], s)
+}
+fn find_hooks(first: 0..=10) {
+    for h in 0..HOOKS { hook_seen[h] = false }
+    for m in first..mod_n {
+        if m >= 10 { break }
+        var fresh_ = true
+        for p in mods[m].at..min(mods[m].at + mods[m].len, SRC) {
+            if fresh_ and starts_at(p, "fn on_") {
+                for h in 0..HOOKS {
+                    let n = p + 3 + HOOK_NAME[h].len
+                    if starts_at(clamp(p + 3), HOOK_NAME[h]) and n < SRC { if bsrc[n] == '(' { hook_seen[h] = true } }
+                }
+            }
+            fresh_ = bsrc[p] == '\n'
+        }
+    }
+}
+fn any_hook() -> bool {
+    for h in hook_seen { if h { return true } }
+    return false
+}
+// Appends to the program the calls to its attached functions, and a main if it has none.
+var hook_text: [800]u8 = zero
+var hook_text_n: 0..=800 = 0
+fn hook_put(s: str) { for c in s { if hook_text_n < 800 {
+    hook_text[hook_text_n] = c
+    hook_text_n += 1
+} } }
+fn add_hooks(has_main: bool) {
+    hook_text_n = 0
+    if not has_main { hook_put("fn main() {{ }}\n") }
+    for h in 0..HOOKS {
+        hook_line[h] = hook_text_n
+        if not hook_seen[h] { continue }
+        hook_put("fn ")
+        hook_put(HOOK_START[h])
+        if h == H_SECOND { hook_put("() {{ on_second(ev_second_) }}\n") } else if h == H_DRAW { hook_put("() {{ on_draw(ev_draw_) }}\n") } else if h == H_WINDOW { hook_put("() {{ place_ = on_window(ev_window_) }}\n") } else {
+            hook_put("() {{ if ")
+            hook_put(HOOK_NAME[h])
+            hook_put("(")
+            hook_put(HOOK_EVENT[h])
+            hook_put(") == Verdict.Block {{ verdict_ = 1 }} }}\n")
+        }
+    }
+    hook_mod = clamp(mod_n)
+    let at_ = add_module("hooks", hook_text[0..hook_text_n])
+    for h in 0..HOOKS { hook_line[h] = clamp(at_ + hook_line[h]) }
+}
+fn module_has_main(m: 0..10) -> bool {
+    var fresh_ = true
+    for p in mods[m].at..min(mods[m].at + mods[m].len, SRC) {
+        if fresh_ and starts_at(p, "fn main(") { return true }
+        fresh_ = bsrc[p] == '\n'
+    }
+    return false
+}
+fn fun_called(s: str) -> 0..=FUNS {
+    for f in 0..fun_n {
+        var t: Text = zero
+        sym_text(mut t, nds[funs[f].node].s)
+        if t.buf[0..t.len] == s { return clamp(f) }
+    }
+    return FUNS
+}
+fn inst_called(s: str) -> 0..=INSTS {
+    let f = fun_called(s)
+    for i in 0..inst_n { if insts[i].f == f { return clamp(i) } }
+    return INSTS
+}
+fn data_called(s: str) -> 0..=XCELLS {     // address of a global; XCELLS if it is missing or overflows
+    for g in 0..glob_n {
+        var t: Text = zero
+        sym_text(mut t, globs[g].s)
+        if t.buf[0..t.len] == s { return clamp(min(globs[g].off, XCELLS)) }
+    }
+    return XCELLS
+}
+// A fault in the appended calls comes from the header its author wrote: show it to them in plain words.
+fn explain_hooks() {
+    if hook_mod >= mod_n or hook_mod >= 10 { return }
+    for k in 0..diag_n {
+        if diags[k].warn or diags[k].at < mods[hook_mod].at { continue }
+        for h in 0..HOOKS {
+            if not hook_seen[h] or diags[k].at < hook_line[h] or diags[k].at > hook_line[h] + 100 { continue }
+            let f = fun_called(HOOK_NAME[h])
+            if f >= FUNS { continue }
+            diags[k].at = nds[funs[f].node].at
+            diags[k].end = clamp(nds[funs[f].node].at + 2)
+            diags[k].msg = zero
+            diags[k].help = zero
+            diags[k].fix = Fix.No
+            text_str(mut diags[k].msg, "expected header: ")
+            text_str(mut diags[k].msg, HOOK_SHAPE[h])
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------- acceptance
+var reached: [INSTS + 1]bool = zero
+fn reach(i: 0..=INSTS, deep: Deep) decreases deep {
+    if reached[i] or deep == 0 { return }
+    reached[i] = true
+    for k in costs[i].from..costs[i].to { if k < EDGES { reach(edges_[k].to, deep - 1) } }
+}
+fn refuse(at_: At) -> bool {
+    ext_why_at = at_
+    return false
+}
+// ---------------------------------------------------------------- what becomes of each piece of data seen
+// Safety proofs say that an extension breaks nothing. These say where the things it sees can go.
+const SEE_KEYS: u32 = 4
+const SEE_FILES: u32 = 8
+const SEE_NET: u32 = 3                     // sites and packets
+const SEE_PAST: u32 = 128                  // reloaded from durable memory: comes from a past that cannot be analysed (a bit outside the events)
+const TO_SCREEN: u8 = 1
+const TO_ANSWER: u8 = 2
+const TO_DISK: u8 = 4
+var tags: [GLOBS]u32 = zero                // bit h: this global may hold something from event h
+var ext_to: [HOOKS]u8 = zero               // where each kind of event goes
+var ext_past: bool = false                 // the answer to the network depends on what happened before
+fn global_called(s: str) -> 0..=GLOBS {
+    for g in 0..glob_n {
+        var t: Text = zero
+        sym_text(mut t, globs[g].s)
+        if t.buf[0..t.len] == s { return clamp(g) }
+    }
+    return GLOBS
+}
+fn tags_of(set: u128) -> u32 {
+    var r: u32 = 0
+    for g in 0..glob_n { if set >> g & 1 == 1 { r = r | tags[g] } }
+    return r
+}
+fn sent_to(seen_: u32, where_: u8) { for h in 0..HOOKS { if seen_ >> h & 1 == 1 { ext_to[h] = ext_to[h] | where_ } } }
+fn spot_of(f: 0..FUNS, s: Sym) -> At {     // first place in f where this name is written
+    for i in funs[f].node..funs[f].last + 1 { if i <= NODS { if nds[i].k == K.Name and nds[i].s == s { return nds[i].at } } }
+    return nds[funs[f].node].at
+}
+fn leak(h: 0..HOOKS, s: Sym, keys: bool, at_: At) -> bool {
+    text_str(mut ext_why, HOOK_NAME[h])
+    text_str(mut ext_why, " reads `")
+    sym_text(mut ext_why, s)
+    text_str(mut ext_why, if keys { "`, which depends on your keystrokes: a site could guess them" } else { "`, which depends on your file names: a site could guess them" })
+    return refuse(at_)
+}
+fn judge_flows() -> bool {
+    ext_to = zero
+    ext_past = false
+    for f in 0..FUNS { flow_root[f] = 0 }
+    for h in 0..HOOKS { if hook_seen[h] and h != H_SECOND {
+        let f = fun_called(HOOK_START[h])
+        if f < FUNS { flow_root[f] = bit_of(global_called(HOOK_EVENT[h])) }
+    } }
+    let known_ = follow_flows()
+    for f in 0..FUNS { flow_root[f] = 0 }
+    if not known_ {
+        text_str(mut ext_why, "dependencies cannot be established: split the functions")
+        return refuse(0)
+    }
+    for g in 0..GLOBS { tags[g] = 0 }
+    for h in 0..HOOKS { if hook_seen[h] and h != H_SECOND {
+        let g = global_called(HOOK_EVENT[h])
+        if g < GLOBS { tags[g] = wrap(1 << h, u32) }
+    } }
+    // A reloaded `keep var` may hold what ANOTHER version wrote: it counts as a source from the past.
+    for g in 0..glob_n { if glob_nodes[g] != 0 and nds[glob_nodes[g]].flag { tags[g] = tags[g] | SEE_PAST } }
+    var moved = true
+    var turns = 0
+    while moved and turns < 200 {
+        moved = false
+        turns += 1
+        for g in 0..glob_n {
+            let t = tags[g] | tags_of(globs_from[g].g)
+            if t != tags[g] {
+                tags[g] = t
+                moved = true
+            }
+        }
+    }
+    if moved { return refuse(0) }
+    for h in 0..HOOKS {
+        if not hook_seen[h] { continue }
+        let f = fun_called(HOOK_NAME[h])
+        let start = fun_called(HOOK_START[h])
+        if f >= FUNS or start >= FUNS { return refuse(0) }
+        let before_ = tags_of(flows[f].ret.g)
+        if h != H_SECOND and h != H_DRAW { sent_to(before_ | (if flows[f].ret.p & 1 == 1 { wrap(1 << h, u32) } else { 0 }), TO_ANSWER) }
+        if h != H_CONNECT and h != H_PACKET and h != H_WINDOW { continue }
+        if h != H_WINDOW and before_ & (SEE_NET | SEE_PAST) != 0 { ext_past = true }
+        // a site can see the answer and even how long it took: these functions read nothing private
+        var inside_ = funs[start].calls
+        for _ in 0..FUNS {
+            var more = false
+            for q in 0..fun_n { if bit_get(inside_, q) { for w_ in 0..4 { if funs[q].calls[w_] & ~inside_[w_] != 0 {
+                inside_[w_] = inside_[w_] | funs[q].calls[w_]
+                more = true
+            } } } }
+            if not more { break }
+        }
+        for q in 0..fun_n { if bit_get(inside_, q) { for g in 0..glob_n {
+            if flows[q].reads >> g & 1 == 1 and tags[g] & (SEE_KEYS | SEE_FILES) != 0 { return leak(h, globs[g].s, tags[g] & SEE_KEYS != 0, spot_of(q, globs[g].s)) }
+        } } }
+    }
+    let shown_: [5]str = ["board_", "told_", "bars_", "bars_kind_", "bars_title_"]
+    for s in shown_ {
+        let g = global_called(s)
+        if g < GLOBS { sent_to(tags[g], TO_SCREEN) }
+    }
+    for g in 0..glob_n {
+        let n = glob_nodes[g]
+        if n == 0 { continue }
+        if not nds[n].flag { continue }
+        if tags[g] & (SEE_KEYS | SEE_FILES) != 0 {
+            text_str(mut ext_why, "`")
+            sym_text(mut ext_why, nds[n].s)
+            text_str(mut ext_why, if tags[g] & SEE_KEYS != 0 { "` would be kept on disk even though it depends on your keystrokes: remove keep" } else { "` would be kept on disk even though it depends on your file names: remove keep" })
+            return refuse(nds[n].at)
+        }
+        sent_to(tags[g], TO_DISK)
+    }
+    return true
+}
+// Is the compiled program an acceptable extension? If not, ext_why says why.
+fn ext_judge() -> bool {
+    ext_why = zero
+    if not any_hook() {
+        text_str(mut ext_why, "no hook defined: define on_connect, on_packet, on_key, on_file, on_second, on_window or on_draw")
+        return refuse(0)
+    }
+    for k in 0..=INSTS { reached[k] = false }
+    var cells: u64 = 0
+    var calls: 0..=INSTS = 0
+    for h in 0..HOOKS {
+        if not hook_seen[h] { continue }
+        let i = inst_called(HOOK_START[h])
+        if i >= INSTS { return refuse(0) }
+        total_cost(i, DEEP)
+        let c = costs[i]
+        if c.work >= NOEND {
+            text_str(mut ext_why, HOOK_NAME[h])
+            text_str(mut ext_why, ": no proven time limit (")
+            why_long(mut ext_why, i)
+            text_str(mut ext_why, ")")
+            return refuse(c.cause)
+        }
+        if c.work > WORK_MAX[h] {
+            text_str(mut ext_why, HOOK_NAME[h])
+            format(mut ext_why, ": up to {c.work} instructions per event, limit {WORK_MAX[h]}")
+            return refuse(0)
+        }
+        cells = max(cells, c.cells)
+        calls = max(calls, c.calls)
+        reach(i, DEEP)
+    }
+    if data_n + cells + 16 > XCELLS {
+        format(mut ext_why, "memory: {sat_add(data_n, cells)} cells requested, limit {XCELLS - 16}")
+        return refuse(0)
+    }
+    if keep_size(kept) > KEEP_FILE {
+        format(mut ext_why, "{keep_size(kept)} bytes to keep (keep), limit {KEEP_FILE}")
+        return refuse(0)
+    }
+    if calls + 2 > XCALLS or code_n >= XPCS {
+        text_str(mut ext_why, "extension too large: split it")
+        return refuse(0)
+    }
+    return judge_flows()
+}
+// Translates the program for an extension. The jbuf area must be writable; it is never executed here.
+fn ext_translate() -> bool denies all {
+    jmid = XCODE * 5 / 8
+    jend = XCODE - 64
+    jcells = XCELLS
+    jcalls = XCALLS
+    jstack = XSTACK
+    jit_build()
+    jmid = HOT
+    jend = JSIZE
+    jcells = CELLS
+    jcalls = CALLS
+    jstack = STACK
+    let good = jready
+    jready = false
+    if good { for i in 0..inst_n {
+        if not reached[i] { continue }
+        if jslow[i] != 0 or jhead[i] == 0 {
+            text_str(mut ext_why, "`")
+            sym_text(mut ext_why, nds[funs[insts[i].f].node].s)
+            text_str(mut ext_why, "` uses an operation reserved for the studio (printing, computation beyond 64 bits)")
+            return refuse(jslow[i])
+        }
+    } } else { text_str(mut ext_why, "extension too large: split it") }
+    return good
+}
+// Installs the translated program in slot k, whose code pages are writable.
+fn ext_place(k: 0..XSLOTS) -> bool {
+    var x: Ext = zero
+    x.board = data_called("board_")
+    x.told = data_called("told_")
+    x.verdict = data_called("verdict_")
+    x.placed = data_called("place_")
+    x.bars = data_called("bars_")
+    x.kind = data_called("bars_kind_")
+    x.title = data_called("bars_title_")
+    if x.placed + 4 > XCELLS or x.bars + BARS_N > XCELLS or x.kind >= XCELLS or x.title + 2 > XCELLS or x.board + 24 > XCELLS or x.told + 241 > XCELLS or x.verdict >= XCELLS or data_n > XCELLS {
+        text_str(mut ext_why, "the extensions library is missing")
+        return refuse(0)
+    }
+    x.data = clamp(data_n)
+    x.keep = kept
+    x.proofs = proof_n
+    x.enter = clamp(jst[J_CONST])
+    x.size = clamp(jhot + max(jcold - XCODE * 5 / 8, 0))
+    for h in 0..HOOKS {
+        if not hook_seen[h] { continue }
+        let i = inst_called(HOOK_START[h])
+        let e = data_called(HOOK_EVENT[h])
+        if i >= INSTS or e + 500 > XCELLS { return refuse(0) }
+        let go = jentry[insts[i].entry]
+        if go == 0 or go >= XCODE or insts[i].frame > XCELLS { return refuse(0) }
+        x.hooks[h] = Hook(on: true, go: go, frame: clamp(insts[i].frame), event: e, work: costs[i].work)
+        x.cells = clamp(max(x.cells, clamp(costs[i].cells, 0..=XCELLS)))
+    }
+    for b in 0..XCODE { xcode[k][b] = jbuf[jskip + b] }
+    for p in 0..XPCS { xret[k][p] = jreturn[p] }
+    load_image(mut xmem[k])
+    x.on = true
+    exts[k] = x
+    return true
+}
+
+// ---------------------------------------------------------------- execution
+enum Fate { Allow, Block, Fault }
+var ext_status: u64 = 0                    // of the last fault: 0 abnormal exit, 1 + processor vector, 100 out of time
+// One event for extension k, whose data is already in memory. The machine code runs without kernel privileges.
+fn ext_call(k: 0..XSLOTS, h: 0..HOOKS) -> Fate {
+    let q = exts[k].hooks[h]
+    let v = exts[k].verdict
+    let d = exts[k].data
+    if not q.on or v >= XCELLS { return Fate.Allow }
+    xmem[k][v] = 0
+    xcalls[0] = [1, d, 0, 0]
+    xctx[k][J_FN] = 0
+    xctx[k][J_CN] = 1
+    xctx[k][J_FP] = d
+    xctx[k][J_TOP] = d + q.frame
+    xctx[k][J_FUEL] = clamp(q.work * 2 + 1000, 0..=0x7FFFFFFF)
+    xctx[k][J_PC] = 0
+    let status = ext_enter(k, exts[k].enter, q.go)
+    ext_status = status
+    // the function returned normally to instruction 1, within the proven time
+    if status != 0 or xctx[k][J_PC] != 1 or wrap(xctx[k][J_FUEL], u32) >= 0x80000000 { return Fate.Fault }
+    return if xmem[k][v] == 1 { Fate.Block } else { Fate.Allow }
+}
+fn ext_text(k: 0..XSLOTS, at_: 0..=XCELLS, s: []u8) {      // fills a Text of the event
+    let n = min(s.len, 240)
+    for i in 0..n { if at_ + i < XCELLS { xmem[k][at_ + i] = s[i] } }
+    if at_ + 240 < XCELLS { xmem[k][at_ + 240] = n }
+}
+fn ext_cell(k: 0..XSLOTS, at_: nat, v: u64) { if at_ < XCELLS { xmem[k][at_] = v } }
+// Text produced by the extension: its address and length are not trusted.
+fn ext_read(k: 0..XSLOTS, at_: u64, n: u64) -> Text {
+    var t: Text = zero
+    for i in 0..min(n, 240) { if at_ < XCELLS { if at_ + i < XCELLS { text_push(mut t, clamp(xmem[k][at_ + i])) } } }
+    return t
+}

@@ -1,0 +1,14 @@
+// Small shared functions: import "tools.bn"
+fn sort(mut t: []u32) {
+    for i in 1..t.len {
+        var j = i
+        while j > 0 and t[j] < t[j - 1] {
+            swap(mut t[j], mut t[j - 1])
+            j -= 1
+        }
+    }
+}
+fn is_sorted(t: []u32) -> bool {
+    for i in 1..t.len { if t[i] < t[i - 1] { return false } }
+    return true
+}

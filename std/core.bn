@@ -1,0 +1,134 @@
+// Borne: base library. Texts, numbers, sorting. Not a single "trusted" line.
+
+struct Text { buf: [240]u8, len: 0..=240 }
+
+fn bytes_equal(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn starts_with(s: []u8, prefix: []u8) -> bool {
+    if s.len < prefix.len { return false }
+    return bytes_equal(s[0..prefix.len], prefix)
+}
+
+fn find_byte(s: []u8, c: u8) -> ?nat {
+    for i in 0..s.len {
+        if s[i] == c { return i }
+    }
+    return none
+}
+
+fn text_push(mut t: Text, c: u8) {
+    if t.len < 240 {
+        t.buf[t.len] = c
+        t.len += 1
+    }
+}
+
+fn text_str(mut t: Text, s: []u8) {
+    for c in s { text_push(mut t, c) }
+}
+
+fn text_nat(mut t: Text, value: u64) {
+    var digits: [20]u8 = zero
+    var n: 0..=20 = 0
+    var v = value
+    while n < 20 {
+        digits[n] = '0' + v % 10
+        n += 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    for i in reversed 0..n { text_push(mut t, digits[i]) }
+}
+
+fn text_int(mut t: Text, value: i64) {
+    if value < 0 {
+        text_push(mut t, '-')
+        text_nat(mut t, -value)
+    } else {
+        text_nat(mut t, value)
+    }
+}
+
+fn text_bool(mut t: Text, b: bool) {
+    text_str(mut t, if b { "true" } else { "false" })
+}
+
+// Six decimals, rounded.
+fn text_f64(mut t: Text, value: f64) {
+    if value != value {
+        text_str(mut t, "nan")
+        return
+    }
+    var v = value
+    if v < 0.0 {
+        text_push(mut t, '-')
+        v = -v
+    }
+    if v > 9.0e18 {
+        text_str(mut t, "inf")
+        return
+    }
+    v = v + 0.0000005
+    let whole = clamp(int(v), u64)
+    text_nat(mut t, whole)
+    text_push(mut t, '.')
+    var frac = clamp(int((v - f64(whole)) * 1000000.0), 0..1000000)
+    var d: [6]u8 = zero
+    for i in reversed 0..6 {
+        d[i] = '0' + frac % 10
+        frac = frac / 10
+    }
+    text_str(mut t, d)
+}
+
+fn text_hex(mut t: Text, value: u64, digits: 1..=16) {
+    for i in reversed 0..digits {
+        let h = (value >> (i * 4)) & 15
+        text_push(mut t, if h < 10 { '0' + h } else { 'a' + h - 10 })
+    }
+}
+
+fn parse_int(s: []u8) -> ?i64 {
+    if s.len == 0 { return none }
+    let neg = s[0] == '-'
+    var v: i64 = 0
+    let first = if neg { 1 } else { 0 }
+    if first >= s.len { return none }
+    for i in first..s.len {
+        let c = s[i]
+        if c < '0' or c > '9' { return none }
+        v = fit(v * 10 + c - '0') else return none
+    }
+    return if neg { -v } else { v }
+}
+
+fn copy_into[T](mut dst: []T, src: []T) -> nat {
+    let n = min(dst.len, src.len)
+    for i in 0..n { dst[i] = src[i] }
+    return n
+}
+
+fn fill[T](mut dst: []T, value: T) {
+    for i in 0..dst.len { dst[i] = value }
+}
+
+fn sin(x: f64) -> f64 {
+    let tau = 6.283185307179586
+    let k = f64(int(x / tau))
+    var a = x - k * tau
+    if a > 3.141592653589793 { a = a - tau }
+    if a < -3.141592653589793 { a = a + tau }
+    if a > 1.5707963267948966 { a = 3.141592653589793 - a }
+    if a < -1.5707963267948966 { a = -3.141592653589793 - a }
+    let q = a * a
+    return a * (1.0 + q * (-0.16666666666666666 + q * (0.008333333333333333 + q * (-0.0001984126984126984 + q * (0.0000027557319223985893 + q * (-0.000000025052108385441720 + q * 0.00000000016059043836821613))))))
+}
+
+fn cos(x: f64) -> f64 { return sin(x + 1.5707963267948966) }
+fn lower(c: u8) -> u8 { return if 'A' <= c <= 'Z' { c + 32 } else { c } }

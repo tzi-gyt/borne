@@ -1,0 +1,1 @@
+local N=120 local function m() local t={} for i=0,N-1 do t[i]={} for j=0,N-1 do t[i][j]=0 end end return t end local a,b,c=m(),m(),m() for i=0,N-1 do for j=0,N-1 do a[i][j]=(i+j)*0.5 b[i][j]=i-j end end for r=1,20 do for i=0,N-1 do for j=0,N-1 do local s=0 for k=0,N-1 do s=s+a[i][k]*b[k][j] end c[i][j]=s end end end print(c[17][33])

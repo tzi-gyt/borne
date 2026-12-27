@@ -1,0 +1,17 @@
+// Smoothness: how long does each displayed frame take?
+// Each bar counts the frames of one duration; 60 frames per second needs less than 16,667.
+import "extension.bn"
+
+var frames: u64 = 0
+var slow: u64 = 0
+var worst: u64 = 0
+
+fn on_draw(d: Drawing) {
+    frames = clamp(frames + 1)
+    if d.micros > 16667 { slow = clamp(slow + 1) }
+    worst = max(worst, d.micros)
+    measure("microseconds per frame", d.micros)
+    show(0, "frames", frames)
+    show(1, "frames too slow", slow)
+    show(2, "slowest, in µs", worst)
+}

@@ -1,0 +1,25 @@
+// The Mandelbrot set, line by line.
+fn depth(cx: f64, cy: f64) -> 0..=60 {
+    var x = 0.0
+    var y = 0.0
+    var n: 0..=60 = 0
+    while n < 60 and x * x + y * y < 4.0 {
+        let t = x * x - y * y + cx
+        y = 2.0 * x * y + cy
+        x = t
+        n += 1
+    }
+    return n
+}
+fn main() {
+    let start = millis()
+    for j in 0..HEIGHT {
+        for i in 0..WIDTH {
+            let n = depth(f64(i) / 135.0 - 2.2, f64(j) / 135.0 - 1.11)
+            let c: u32 = if n == 60 { 0x0B161C } else { n * 4 << 16 | min(n * 9, 255) << 8 | 60 + n * 3 }
+            draw_pixel(i, j, c)
+        }
+        if j % 4 == 3 { next_frame() }
+    }
+    print("120,000 points in {(millis() - start) / 100} tenths of a second")
+}

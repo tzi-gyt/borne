@@ -1,0 +1,216 @@
+// Test bench of extensions under Linux. Input: a mode byte, then the program.
+// 'c': accept or refuse; 'r': send 300 events to the machine code and to the interpreter, and compare the whole memory;
+// 'p': replay 400 events, changing only the keys and the file names: nothing the network can see may change.
+import "../self/lex.bn"
+import "../self/parse.bn"
+import "../self/prove.bn"
+import "../self/types.bn"
+import "../self/gen.bn"
+import "../self/flow.bn"
+import "../self/keep.bn"
+import "../self/vm.bn"
+import "../self/jit.bn"
+import "../self/ext.bn"
+const CORE = embed("../std/core.bn")
+struct Mono { glyph_: u32, size: 0..=4 }
+fn mono_glyph(t: Text, i: nat) -> Mono { return Mono(glyph_: t.buf[i] else 0, size: 1) }
+fn draw_mono(x: i32, y: i32, g: u32, c: u32) { dot(x, y, c ^ g) }
+trusted fn protect(at_: u64, size: u64, rights: u64) -> bool { return asm_get("mov rax, 10\nmov rdi, $1\nmov rsi, $2\nmov rdx, $3\nsyscall\nmov $0, rax", at_, size, rights) == 0 }
+trusted fn enter_at(target_: u64, state: u64) {
+    asm("mov rax, $0\nmov rcx, $1\nsub rsp, 136\npush rbx\npush rbp\npush r12\npush r13\npush r14\npush r15\nmov rbp, rcx\ncall rax\npop r15\npop r14\npop r13\npop r12\npop rbp\npop rbx\nadd rsp, 136", target_, state)
+}
+fn jit_enter(target_: u64) { _ = target_ }
+var room: [73728]u8 = zero                 // executed code: whole pages
+trusted fn ext_enter(k: 0..XSLOTS, enter: 0..XCODE, go: 0..XCODE) -> u64 {
+    let base_ = addr_of(room) + (4096 - (addr_of(room) & 4095) & 4095)
+    xctx[k][J_BASE] = base_
+    xctx[k][J_VST] = addr_of(xst)
+    xctx[k][J_FNP] = addr_of(xst)
+    xctx[k][J_CALLS] = addr_of(xcalls)
+    xctx[k][J_RET] = addr_of(xret[k])
+    xctx[k][J_MEM] = addr_of(xmem[k])
+    xctx[k][J_GO] = wrap(base_ + go)
+    enter_at(wrap(base_ + enter), addr_of(xctx[k]))
+    return 0
+}
+trusted fn seal() -> bool {
+    let skip_: 0..=4095 = clamp((4096 - (addr_of(room) & 4095)) & 4095)
+    for i in 0..XCODE { room[skip_ + i] = xcode[0][i] }
+    return protect(wrap(addr_of(room) + skip_), XCODE, 5)
+}
+var input_: [70000]u8 = zero
+var seed_: u64 = 88172645463325252
+fn dice(n: 1..=4294967295) -> u32 {
+    seed_ = seed_ ^ wrap(seed_ << 13, u64)
+    seed_ = seed_ ^ seed_ >> 7
+    seed_ = seed_ ^ wrap(seed_ << 17, u64)
+    return wrap(seed_ % n)
+}
+const SITES: [6]str = ["example.org", "ads.example.org", "ads.doubleclick.net", "doubleclick.net", "a", ""]
+fn put_event(h: 0..HOOKS) {
+    let e = exts[0].hooks[h].event
+    match h {
+        0 => {
+            ext_text(0, e, SITES[dice(6) % 6])
+            ext_text(0, clamp(e + 241), SITES[dice(6) % 6])
+            ext_cell(0, e + 482, dice(2))
+            ext_cell(0, e + 483, dice(100000))
+        }
+        1 => {
+            ext_cell(0, e, dice(2))
+            ext_cell(0, e + 1, dice(256))
+            ext_cell(0, e + 2, dice(4294967295))
+            ext_cell(0, e + 3, dice(65536))
+            ext_cell(0, e + 4, dice(1500))
+            ext_cell(0, e + 5, dice(100000))
+        }
+        2 => {
+            ext_cell(0, e, dice(256))
+            ext_cell(0, e + 1, dice(2))
+            ext_cell(0, e + 2, dice(100000))
+        }
+        3 => {
+            ext_text(0, e, SITES[dice(6) % 6])
+            ext_cell(0, e + 241, dice(2))
+            ext_cell(0, e + 242, dice(16385))
+            ext_cell(0, e + 243, dice(100000))
+        }
+        5 => {
+            for i in 0..3 { ext_cell(0, e + i, dice(12)) }
+            ext_cell(0, e + 3, dice(2))
+            for i in 4..10 { ext_cell(0, e + i, dice(1200)) }
+        }
+        6 => {
+            ext_cell(0, e, dice(30000))
+            ext_cell(0, e + 1, dice(921600))
+            ext_cell(0, e + 2, dice(12))
+        }
+        else => ext_cell(0, e, dice(100000))
+    }
+}
+// One life of the extension. Private events come from another seed; the trace sums up what the network can observe.
+fn life(private_: u64) -> u64 {
+    var trace: u64 = 7
+    var public_: u64 = 88172645463325252
+    var other: u64 = private_
+    load_image(mut xmem[0])
+    seed_ = public_
+    for _ in 0..400 {
+        seed_ = public_
+        let h = dice(HOOKS) % HOOKS
+        public_ = seed_
+        if not exts[0].hooks[h].on { continue }
+        let hidden = h == H_KEY or h == H_FILE
+        if hidden {                        // including how many there are
+            seed_ = other
+            if dice(4) == 0 {
+                other = seed_
+                continue
+            }
+        }
+        put_event(h)
+        if hidden { other = seed_ } else { public_ = seed_ }
+        let fate = ext_call(0, h)
+        if fate == Fate.Fault { print("FAULT") }
+        if hidden or h == H_SECOND or h == H_DRAW { continue }
+        // the answer, and the exact number of instructions left: even the duration
+        trace = fold_hash(fold_hash(trace, h), if fate == Fate.Block { 1 } else { 0 })
+        trace = fold_hash(trace, xctx[0][J_FUEL])
+        if h == H_WINDOW { let q = exts[0].placed
+            for i in 0..4 { if q + i < XCELLS { trace = fold_hash(trace, xmem[0][q + i]) } }
+        }
+    }
+    return trace
+}
+fn main() {
+    var n = 0
+    while n < input_.len {
+        let g = read_input(mut input_[n..input_.len])
+        if g == 0 { break }
+        n = clamp(n + g)
+    }
+    if n < 1 or n > input_.len { return }
+    let mode = input_[0]
+    compiler_reset()
+    _ = add_module("std/core.bn", CORE)
+    _ = add_module("extension.bn", EXT_LIB)
+    user_at = add_module("program.bn", input_[1..n])
+    find_hooks(3)
+    add_hooks(module_has_main(3))
+    parse_module(1, true)
+    parse_module(2, true)
+    parse_module(3, false)
+    parse_module(4, false)
+    var ok = false
+    if err_n == 0 { ok = compile_program() }
+    explain_hooks()
+    for d in diags[0..diag_n] { if not d.warn { print("E{d.code} {line_in(d.at)}:{col_in(d.at)} {d.msg} | {d.help}") } }
+    if err_n > 0 or not ok { return }
+    if ext_judge() { if ext_translate() { ok = ext_place(0) } else { ok = false } } else { ok = false }
+    if not ok {
+        print("REFUSED {ext_why} | line {if ext_why_at > 0 { line_in(ext_why_at) } else { 0 }}")
+        return
+    }
+    print("OK {exts[0].proofs} proofs, {exts[0].data} + {exts[0].cells} cells, {exts[0].size} bytes")
+    for h in 0..HOOKS { if exts[0].hooks[h].on { print("{HOOK_NAME[h]}: at most {exts[0].hooks[h].work} instructions") } }
+    print("flows: {ext_to[0]} {ext_to[1]} {ext_to[2]} {ext_to[3]} {ext_to[4]} {ext_to[5]} {ext_to[6]}, past {ext_past}, kept {kept.n}")
+    if mode == 'p' {
+        if not seal() { return }
+        let one = life(4101842887655102017)
+        for k in 0..6 { if life(1181783497276652981 + k * 7919) != one {
+            print("LEAK")
+            return
+        } }
+        print("nothing changes")
+        return
+    }
+    if mode != 'r' or not seal() { return }
+    link_natives()
+    if not vm_reset() { return }
+    var blocked = 0
+    var most: [HOOKS]u64 = zero
+    for turn in 0..300 {
+        let h = dice(HOOKS) % HOOKS
+        if not exts[0].hooks[h].on { continue }
+        put_event(h)
+        let v = exts[0].verdict
+        if v >= XCELLS { return }
+        xmem[0][v] = 0
+        for c in 0..exts[0].data { if c < CELLS and c < XCELLS { vmem[c] = xmem[0][c] } }
+        let i = inst_called(HOOK_START[h])
+        if i >= INSTS { return }
+        let fate = ext_call(0, h)
+        vcalls[0] = [1, data_n, 0, 0]
+        vcn = 1
+        vfp = data_n
+        vtop = clamp(data_n + insts[i].frame)
+        vsp = 0
+        vpc = insts[i].entry
+        vinst = i
+        vstate = Vs.Running
+        vcount = 0
+        while vstate == Vs.Running and vpc != 1 { vm_run(1) }
+        most[h] = max(most[h], vcount)
+        if vstate != Vs.Running or fate == Fate.Fault {
+            print("FAULT on turn {turn}: {vwhy}")
+            return
+        }
+        if vcount > exts[0].hooks[h].work {
+            print("WRONG DURATION {HOOK_NAME[h]}: {vcount}")
+            return
+        }
+        if fate == Fate.Block { blocked = clamp(blocked + 1) }
+        for c in 0..exts[0].data { if c < CELLS and c < XCELLS { if vmem[c] != xmem[0][c] {
+            print("DIFFERENCE on turn {turn}, cell {c}: {vmem[c]} and {xmem[0][c]}")
+            return
+        } } }
+    }
+    print("300 events, {blocked} refused, same memory")
+    for h in 0..HOOKS { if most[h] > 0 { print("{HOOK_NAME[h]}: {most[h]} instructions observed") } }
+    for r in 0..8 {
+        let b = exts[0].board + r * 3
+        if b + 2 < XCELLS { if xmem[0][b + 1] > 0 { print("  {ext_read(0, xmem[0][b], xmem[0][b + 1])} = {xmem[0][b + 2]}") } }
+    }
+    let q = exts[0].told
+    if q + 240 < XCELLS { print("  {ext_read(0, q, xmem[0][q + 240])}") }
+}

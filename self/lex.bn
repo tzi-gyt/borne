@@ -1,0 +1,508 @@
+// Borne in Borne: lexer. The whole compiler lives in fixed arrays and reaches no hardware.
+const SRC = 98304                          // sources: library + program + imported files
+const TOKS = 36000
+const SYMS = 4000
+const NUMS = 6000
+const TEXTS = 65536
+type At = 0..=SRC
+type Sym = 0..=SYMS
+
+enum T {
+    Eof, Nl, Int, Float, Name, Text, Open, Close, LHole, RHole,
+    RangeEq, Range, Arrow, Then, Eq, Ne, Le, Ge, Shl, Shr, Set, AddSet, SubSet, MulSet, DivSet, ModSet, AndSet, OrSet, XorSet, ShlSet, ShrSet,
+    Plus, Minus, Star, Slash, Percent, Amp, Pipe, Caret, Tilde, Lt, Gt, LPar, RPar, LBrace, RBrace, LBrack, RBrack, Comma, Colon, Dot, Quest,
+    Import, Const, Type, Struct, Enum, Var, Let, Fn, Mut, Return, If, Else, While, For, In, Match, Break, Continue, And, Or, Not, True, False, None, Zero,
+    Trusted, Interrupt, Export, Extern, Atomic, Prove, Secret
+}
+const KEYWORDS: [36]str = ["import", "const", "type", "struct", "enum", "var", "let", "fn", "mut", "return", "if", "else", "while", "for", "in", "match", "break", "continue", "and", "or", "not", "true", "false", "none", "zero", "trusted", "interrupt", "export", "extern", "atomic", "prove", "secret", "", "", "", ""]
+const KW: [32]T = [T.Import, T.Const, T.Type, T.Struct, T.Enum, T.Var, T.Let, T.Fn, T.Mut, T.Return, T.If, T.Else, T.While, T.For, T.In, T.Match, T.Break, T.Continue, T.And, T.Or, T.Not, T.True, T.False, T.None, T.Zero, T.Trusted, T.Interrupt, T.Export, T.Extern, T.Atomic, T.Prove, T.Secret]
+const OPS: [47]str = ["..=", "<<=", ">>=", "..", "->", "=>", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "+", "-", "*", "/", "%", "&", "|", "^", "~", "<", ">", "=", "(", ")", "{{", "}}", "[", "]", ",", ":", ".", "?", "", "", "", "", ""]
+const OPK: [42]T = [T.RangeEq, T.ShlSet, T.ShrSet, T.Range, T.Arrow, T.Then, T.Eq, T.Ne, T.Le, T.Ge, T.Shl, T.Shr, T.AddSet, T.SubSet, T.MulSet, T.DivSet, T.ModSet, T.AndSet, T.OrSet, T.XorSet, T.Plus, T.Minus, T.Star, T.Slash, T.Percent, T.Amp, T.Pipe, T.Caret, T.Tilde, T.Lt, T.Gt, T.Set, T.LPar, T.RPar, T.LBrace, T.RBrace, T.LBrack, T.RBrack, T.Comma, T.Colon, T.Dot, T.Quest]
+
+struct Tok { k: T, v: u32, at: At, end: At }
+struct Name_ { at: At, len: 0..=SRC, next: Sym }
+struct Piece { at: 0..=TEXTS, len: 0..=TEXTS }
+
+var bsrc: [SRC]u8 = zero
+var bsrc_n: At = 0
+var toks: [TOKS]Tok = zero
+var tok_n: 0..=TOKS = 0
+var syms: [SYMS + 1]Name_ = zero           // 0: none
+var sym_n: Sym = 0
+var sym_heads: [4096]Sym = zero
+var nums: [NUMS]i128 = zero                // integers, or the bits of an f64
+var num_n: 0..=NUMS = 0
+var texts: [TEXTS]u8 = zero                // decoded texts
+var text_n: 0..=TEXTS = 0
+var pieces: [4000]Piece = zero
+var piece_n: 0..=4000 = 0
+
+// ---------------------------------------------------------------- files: the source is a sequence of modules
+struct Module { at: At, len: At, name: Text }
+var mods: [10]Module = zero
+var mod_n: 0..=10 = 0
+fn mod_of(p: At) -> 0..10 {
+    for i in reversed 0..mod_n { if p >= mods[i].at { return clamp(i) } }
+    return 0
+}
+const ROWS = 8000
+var rows: [ROWS]At = zero                  // start of each line, all modules in a row
+var row_n: 0..=ROWS = 0
+fn note_rows(from: At, to: At) {
+    var p = from
+    while p <= to {
+        if row_n < ROWS {
+            rows[row_n] = p
+            row_n += 1
+        }
+        while p < to and bsrc[p] != '\n' { p += 1 }
+        if p >= to { return }
+        p += 1
+    }
+}
+fn row_of(p: At) -> 0..=ROWS {             // number of lines that start before p, or at p
+    var lo: 0..=ROWS = 0
+    var hi: 0..=ROWS = row_n
+    while lo < hi and hi <= ROWS {
+        let mid = (lo + hi) / 2
+        if rows[mid] <= p { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+fn line_in(p: At) -> 1..=ROWS { return clamp(row_of(p) - row_of(mods[mod_of(p)].at) + 1) }
+fn col_in(p: At) -> 1..=100000 {
+    var i = p
+    while i > 0 {
+        if bsrc[i - 1] == '\n' { break }
+        i -= 1
+    }
+    var n: 1..=100000 = 1
+    for k in i..p { if k < SRC { if bsrc[k] & 0xC0 != 0x80 { n = clamp(n + 1) } } }
+    return n
+}
+
+// ---------------------------------------------------------------- diagnostics
+enum Fix { No, Clamp, ElseZero, Ignore, Mut, Drop, Rename }
+struct Diag { code: u16, warn: bool, at: At, end: At, msg: Text, help: Text, fix: Fix, word: Sym }
+const DIAGS = 40
+var diags: [DIAGS]Diag = zero
+var diag_n: 0..=DIAGS = 0
+var err_n: 0..=DIAGS = 0
+var quiet: 0..=1000 = 0                    // > 0: dry pass, nothing is reported or emitted
+var failed: bool = false                   // an error was already reported in this statement
+var mark_n: 0..=DIAGS = 0
+fn add_diag(code: u16, at: At, end: At, msg: Text, help: Text, fix: Fix) {
+    if failed or quiet > 0 {
+        failed = true
+        return
+    }
+    failed = true
+    for d in diags[0..diag_n] { if d.code == code and d.at == at { return } }
+    if diag_n < DIAGS {
+        diags[diag_n] = Diag(code: code, warn: false, at: at, end: max(at, end), msg: msg, help: help, fix: fix, word: 0)
+        diag_n += 1
+        err_n = clamp(err_n + 1)
+    }
+}
+fn complain(code: u16, at: At, end: At, msg: []u8, help: []u8) {
+    var m: Text = zero
+    var h: Text = zero
+    text_str(mut m, msg)
+    text_str(mut h, help)
+    add_diag(code, at, end, m, h, Fix.No)
+}
+
+// ---------------------------------------------------------------- names
+fn name_hash(s: []u8) -> u32 {
+    var h: u32 = 2166136261
+    for c in s { h = wrap((h ^ c) * 16777619) }
+    return h
+}
+fn sym_text(mut t: Text, s: Sym) {
+    let a = syms[s].at
+    let b = min(a + syms[s].len, SRC)
+    text_str(mut t, bsrc[a..b])
+}
+fn intern(at: At, end: At) -> Sym {
+    if end < at { return 0 }
+    let b = name_hash(bsrc[at..end]) & 4095
+    var s = sym_heads[b]
+    var guard_ = 0
+    while s != 0 and guard_ < SYMS {
+        guard_ = clamp(guard_ + 1)
+        let a = syms[s].at
+        let e = min(a + syms[s].len, SRC)
+        if bytes_equal(bsrc[a..e], bsrc[at..end]) { return s }
+        s = syms[s].next
+    }
+    if sym_n >= SYMS { return 0 }
+    sym_n += 1
+    syms[sym_n] = Name_(at: at, len: end - at, next: sym_heads[b])
+    sym_heads[b] = sym_n
+    return sym_n
+}
+fn letter(c: u8) -> bool { return 'a' <= c <= 'z' or 'A' <= c <= 'Z' or c == '_' }
+fn digit(c: u8) -> bool { return '0' <= c <= '9' }
+fn byte_at(i: nat) -> u8 { return if i < bsrc_n { bsrc[i] } else { 0 } }
+
+// ---------------------------------------------------------------- numbers
+fn hex_digit(c: u8) -> 0..=16 { return if '0' <= c <= '9' { c - '0' } else if 'a' <= c <= 'f' { c - 87 } else if 'A' <= c <= 'F' { c - 55 } else { 16 } }
+fn add_num(v: i128) -> u32 {
+    if num_n >= NUMS { return 0 }
+    nums[num_n] = v
+    num_n += 1
+    return num_n - 1
+}
+// m x 10^e, rounded to nearest as IEEE 754 requires (exact for e between -27 and 18)
+type Wide = 0..0x40000000000000000000000000000000
+fn decimal(m: u64, e: -400..=400) -> f64 {
+    if m == 0 { return 0.0 }
+    var num: Wide = m
+    var den: Wide = 1
+    var left: i32 = e
+    while left > 0 and num < 0x1000000000000000000000000000 {
+        num = clamp(num * 10)
+        left -= 1
+    }
+    while left < 0 and den < 100000000000000000000000000 {
+        den = clamp(den * 10)
+        left += 1
+    }
+    // long division in binary: 64 significant bits and a sticky remainder bit
+    var shift: -400..=400 = 0
+    while num < den and shift < 200 {
+        num = clamp(num * 2)
+        shift += 1
+    }
+    var d2 = den
+    while d2 <= num and shift > -200 {
+        if d2 >= 0x20000000000000000000000000000000 { break }
+        d2 = clamp(d2 * 2)
+        shift = clamp(shift - 1)
+    }
+    if d2 > num {
+        d2 = d2 >> 1
+        shift = clamp(shift + 1)
+    }
+    var q: u64 = 0
+    for _ in 0..64 {
+        q = wrap(q << 1)
+        if num >= d2 {
+            num = clamp(num - d2)
+            q = q | 1
+        }
+        num = clamp(num * 2)
+    }
+    // value = q / 2^63 x 2^-shift; rounded to nearest even on 53 bits
+    var top_ = q >> 11
+    let rest = q & 2047
+    if rest > 1024 or rest == 1024 and (num != 0 or top_ & 1 == 1) { top_ = clamp(top_ + 1) }
+    var r = f64(top_)
+    var k: i32 = clamp(-shift - 52, -400..=400)
+    while k > 0 {
+        r = r * 2.0
+        k -= 1
+    }
+    while k < 0 {
+        r = r * 0.5
+        k += 1
+    }
+    while left > 0 {
+        r = r * 10.0
+        left -= 1
+    }
+    while left < 0 {
+        r = r / 10.0
+        left += 1
+    }
+    return r
+}
+
+fn push_tok(k: T, v: u32, at: At, end: At) {
+    if tok_n < TOKS {
+        toks[tok_n] = Tok(k: k, v: v, at: at, end: end)
+        tok_n += 1
+    }
+}
+fn continues(k: T) -> bool {               // a line ending like this continues
+    let i = k.index
+    return i >= T.RangeEq.index and i <= T.Gt.index or k == T.Comma or k == T.Colon or k == T.Dot or k == T.And or k == T.Or or k == T.Not or k == T.In
+}
+fn keep_text(c: u8) {
+    if text_n < TEXTS {
+        texts[text_n] = c
+        text_n += 1
+    }
+}
+fn end_piece(from: 0..=TEXTS) -> u32 {
+    if piece_n >= 4000 { return 0 }
+    pieces[piece_n] = Piece(at: from, len: clamp(text_n - from))
+    piece_n += 1
+    return piece_n - 1
+}
+fn escape_code(c: u8) -> ?u8 {
+    return match c {
+        'n' => 10
+        't' => 9
+        'r' => 13
+        '0' => 0
+        '\\' => 92
+        '"' => 34
+        '\'' => 39
+        'e' => 27
+        'b' => 8
+        else => none
+    }
+}
+
+struct Mode { quote: bool, braces: 0..=1000, start: At, holes: bool }    // inside a text, or inside code (open braces)
+fn lex_error(at: At, msg: []u8, help: []u8) {
+    complain(1, at, clamp(at + 1), msg, help)
+    failed = false
+}
+// Splits bsrc[from..to] into tokens, appended to the list.
+fn lex(from: At, to: At) -> bool {
+    var i: 0..=200000 = from
+    var stack: [12]Mode = zero
+    var sp: 0..12 = 0
+    var round: [200]bool = zero            // stack of open ( [ {; inside ( or [, an end of line does not count
+    var deep_: 0..=200 = 0
+    while i < to and i < SRC {
+        let c = bsrc[i]
+        let p: At = clamp(i)
+        if stack[sp].quote {               // ---- inside a text
+            let begin = text_n
+            var closed = false
+            while i < to and i < SRC {
+                let q = bsrc[i]
+                if q == '\n' { break }
+                if q == '"' {
+                    closed = true
+                    break
+                }
+                if q == '\\' {
+                    let x = byte_at(i + 1)
+                    if x == 'x' {
+                        let h = hex_digit(byte_at(i + 2))
+                        let l = hex_digit(byte_at(i + 3))
+                        if h > 15 or l > 15 {
+                            lex_error(clamp(i), "incomplete \\x escape", "two hexadecimal digits: \\x1B")
+                            return false
+                        }
+                        keep_text(h * 16 + l)
+                        i += 4
+                    } else if let v = escape_code(x) {
+                        keep_text(v)
+                        i += 2
+                    } else {
+                        lex_error(clamp(i), "unknown escape in a text", "")
+                        return false
+                    }
+                    continue
+                }
+                if (q == '{' or q == '}') and byte_at(i + 1) == q {
+                    keep_text(q)
+                    i += 2
+                    continue
+                }
+                if q == '{' { break }
+                keep_text(q)
+                i += 1
+            }
+            let q = byte_at(i)
+            if closed {
+                if text_n > begin or not stack[sp].holes { push_tok(T.Text, end_piece(begin), stack[sp].start, clamp(i + 1)) }
+                push_tok(T.Close, 0, clamp(i), clamp(i + 1))
+                if sp == 0 { return false }
+                sp -= 1
+                i = clamp(i + 1)
+            } else if q == '{' and i < to {
+                if text_n > begin { push_tok(T.Text, end_piece(begin), stack[sp].start, clamp(i)) }
+                stack[sp].holes = true
+                push_tok(T.LHole, 0, clamp(i), clamp(i + 1))
+                if sp >= 11 {
+                    lex_error(clamp(i), "texts nested too deep", "")
+                    return false
+                }
+                sp += 1
+                stack[sp] = Mode(quote: false, braces: 0, start: clamp(i), holes: false)
+                i = clamp(i + 1)
+            } else {
+                lex_error(stack[sp].start, "unterminated text", "close with a quote on the same line")
+                return false
+            }
+            continue
+        }
+        if c == ' ' or c == '\t' or c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '/' and byte_at(i + 1) == '/' {
+            while i < to and i < SRC and bsrc[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '\n' {
+            i += 1
+            if sp > 0 {
+                lex_error(stack[sp].start, "`{{` is never closed in the text", "write {{{{ for a literal brace")
+                return false
+            }
+            let inside_ = if deep_ > 0 { round[deep_ - 1] } else { false }
+            if not inside_ and tok_n > 0 {
+                let l = toks[tok_n - 1].k
+                if l != T.Nl and not continues(l) { push_tok(T.Nl, 0, p, p) }
+            }
+            continue
+        }
+        if c == '"' or c == '\\' and sp > 0 and byte_at(i + 1) == '"' {
+            if sp >= 11 {
+                lex_error(p, "texts nested too deep", "")
+                return false
+            }
+            i += if c == '"' { 1 } else { 2 }
+            push_tok(T.Open, 0, p, p)
+            sp += 1
+            stack[sp] = Mode(quote: true, braces: 0, start: p, holes: false)
+            continue
+        }
+        if letter(c) {
+            var e: nat = i + 1
+            while e < to and (letter(byte_at(e)) or digit(byte_at(e))) { e += 1 }
+            let end: At = clamp(e)
+            var kind = T.Name
+            if p < end and c >= 'a' and end - p <= 9 { for k in 0..32 {
+                let w_ = KEYWORDS[k]
+                if (w_[0] else 0) == c and w_.len == end - p { if bytes_equal(w_, bsrc[p..end]) {
+                    kind = KW[k]
+                    break
+                } }
+            } }
+            push_tok(kind, if kind == T.Name { intern(p, end) } else { 0 }, p, end)
+            i = clamp(e)
+            continue
+        }
+        if digit(c) {
+            var v: i128 = 0
+            var big = false
+            var e: nat = i
+            let x = byte_at(i + 1)
+            if c == '0' and (x == 'x' or x == 'b') {
+                let base = if x == 'x' { 16 } else { 2 }
+                e = i + 2
+                while e < to {
+                    let h = hex_digit(byte_at(e))
+                    if byte_at(e) != '_' {
+                        if h >= base { break }
+                        if v > 0x3FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF { big = true } else { v = clamp(v * base + h) }
+                    }
+                    e += 1
+                }
+                push_tok(T.Int, add_num(v), p, clamp(e))
+            } else {
+                while e < to and (digit(byte_at(e)) or byte_at(e) == '_') {
+                    if byte_at(e) != '_' { if v > 10000000000000000000000000000000000000 or v < 0 { big = true } else { v = v * 10 + (byte_at(e) & 15) } }
+                    e += 1
+                }
+                if byte_at(e) == '.' and digit(byte_at(e + 1)) {
+                    var ex: i32 = 0
+                    e += 1
+                    while e < to and (digit(byte_at(e)) or byte_at(e) == '_') {
+                        if byte_at(e) != '_' and 0 <= v < 1000000000000000000 {
+                            v = v * 10 + (byte_at(e) & 15)
+                            ex = clamp(ex - 1)
+                        }
+                        e += 1
+                    }
+                    let s = byte_at(e + 1)
+                    if lower(byte_at(e)) == 'e' and (digit(s) or (s == '-' or s == '+') and digit(byte_at(e + 2))) {
+                        e += if digit(s) { 1 } else { 2 }
+                        var x10: i32 = 0
+                        while e < to and digit(byte_at(e)) {
+                            x10 = clamp(x10 * 10 + byte_at(e) - '0', 0..=1000)
+                            e += 1
+                        }
+                        ex = clamp(if s == '-' { ex - x10 } else { ex + x10 })
+                    }
+                    push_tok(T.Float, add_num(float_bits(decimal(clamp(v), clamp(ex)))), p, clamp(e))
+                } else {
+                    if byte_at(p) == '0' and v > 0 {
+                        lex_error(p, "malformed number", "a decimal number does not start with 0")
+                        return false
+                    }
+                    push_tok(T.Int, add_num(v), p, clamp(e))
+                }
+            }
+            if big {
+                lex_error(p, "number too large", "")
+                return false
+            }
+            i = clamp(max(e, i + 1))
+            continue
+        }
+        if c == '\'' {
+            var v: u8 = 0
+            var e: nat = i + 3
+            if byte_at(i + 1) == '\\' {
+                e = i + 4
+                if let q = escape_code(byte_at(i + 2)) { v = q } else {
+                    lex_error(p, "unknown escape", "")
+                    return false
+                }
+            } else { v = byte_at(i + 1) }
+            if byte_at(e - 1) != '\'' or byte_at(i + 1) == '\n' {
+                lex_error(p, "malformed character", "a single ASCII character in quotes: 'a'")
+                return false
+            }
+            push_tok(T.Int, add_num(v), p, clamp(e))
+            i = clamp(e)
+            continue
+        }
+        // ---- operators, longest first
+        var found_op = 42
+        for k in 0..42 {
+            let w_ = OPS[k]
+            if (w_[0] else 0) == c and i + w_.len <= to and to <= SRC { if bytes_equal(bsrc[i..i + w_.len], w_) {
+                found_op = k
+                break
+            } }
+        }
+        if found_op >= 42 {
+            var m: Text = zero
+            format(mut m, "unexpected character")
+            lex_error(p, m.buf[0..m.len], "")
+            return false
+        }
+        let k = OPK[found_op]
+        let size = OPS[found_op].len
+        if sp > 0 {                        // the brace that closes { ... } inside a text
+            if k == T.LBrace { stack[sp].braces = clamp(stack[sp].braces + 1) }
+            if k == T.RBrace {
+                if stack[sp].braces == 0 {
+                    push_tok(T.RHole, 0, p, clamp(i + 1))
+                    sp -= 1
+                    i += 1
+                    continue
+                }
+                stack[sp].braces = clamp(stack[sp].braces - 1)
+            }
+        }
+        if k == T.LPar or k == T.LBrack or k == T.LBrace {
+            if deep_ < 200 {
+                round[deep_] = k != T.LBrace
+                deep_ += 1
+            }
+        } else if k == T.RPar or k == T.RBrack or k == T.RBrace { if deep_ > 0 { deep_ -= 1 } }
+        push_tok(k, 0, p, clamp(i + size))
+        i = clamp(i + max(size, 1))
+    }
+    if sp > 0 {
+        lex_error(stack[sp].start, "unterminated text", "close with a quote on the same line")
+        return false
+    }
+    if tok_n >= TOKS - 2 {
+        lex_error(from, "program too long for the studio", "")
+        return false
+    }
+    push_tok(T.Nl, 0, to, to)
+    return true
+}

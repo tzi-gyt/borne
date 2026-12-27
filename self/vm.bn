@@ -1,0 +1,652 @@
+// Borne in Borne: the studio machine. It runs the code produced by gen.bn in its own memory,
+// checks every access, and hands control back regularly: a program can neither freeze nor damage BorneOS.
+// Sizes are multiples of a page: these are the only areas BorneOS opens to the program.
+const CELLS = 299520
+const STACK = 6144
+const CALLS = 6016
+const OUTS = 32768
+const VW = 400                             // canvas
+const VH = 300
+var vmem: [CELLS]u64 = zero
+var vst: [STACK]i128 = zero                // evaluation stack
+// Calls in progress: return, frame, stack height, function. 64-bit words, shared with the machine code (jit.bn).
+var vcalls: [CALLS][4]u64 = zero
+enum Vs { Off, Running, Paused, Waiting, Done, Broken }
+var vstate: Vs = Vs.Off
+var vpc: 0..=CODE = 0
+var vsp: 0..=STACK = 0
+var vfp: Cells = 0
+var vtop: Cells = 0                        // end of the stack of frames
+var vcn: 0..=CALLS = 0
+var vinst: 0..=INSTS = 0
+var vat: At = 0                            // current source instruction
+var vcount: u64 = 0                        // instructions executed
+var vwhy: Text = zero
+var vout: [OUTS]u8 = zero                  // console, a ring buffer
+var vout_n: u64 = 0
+var vcanvas: [VH][VW]u32 = zero
+var vdrawn: bool = false                   // does the program draw?
+var vframe: bool = false                   // a frame is complete
+var vseed: u64 = 88172645463325252
+var vmillis: u64 = 0
+var vsleep: u64 = 0
+struct Input_ { x: 0..VW, y: 0..VH, down: bool, keys: [8]bool }
+var vin: Input_ = zero
+var vbreaks: [ROWS + 1]bool = zero         // breakpoints, by program line
+var vstep: 0..=3 = 0                       // 0: free, 1: step by step, 2: step over, 3: step out
+var vstep_depth: 0..=CALLS = 0
+var vskip: At = 0                          // do not stop twice at the same place
+
+fn say_out(c: u8) {
+    vout[vout_n % OUTS] = c
+    vout_n = clamp(vout_n + 1)
+}
+fn vm_break(why: []u8) {
+    vwhy = zero
+    text_str(mut vwhy, why)
+    vstate = Vs.Broken
+}
+fn load_image(mut m: []u64) {              // initial memory of the compiled program
+    for i in 0..m.len { m[i] = 0 }
+    for k in 0..init_n {
+        let q = inits[k]
+        if q.text {
+            let p = pieces[clamp(q.v, 0..4000)]
+            for i in 0..p.len { if q.at + i < m.len { m[q.at + i] = texts[p.at + i] else 0 } }
+        } else { for i in q.at..q.at + q.count { if i < m.len { m[i] = q.v } } }
+    }
+}
+fn vm_reset() -> bool {                    // prepares the memory; false if the program asks for too much
+    vstate = Vs.Off
+    if data_n >= CELLS { return false }
+    load_image(mut vmem)
+    for y in 0..VH { for x in 0..VW { vcanvas[y][x] = 0xFF10212A } }
+    vpc = 0
+    vsp = 0
+    vfp = data_n
+    vtop = data_n
+    vcn = 0
+    vinst = 0
+    vat = 0
+    vcount = 0
+    vout_n = 0
+    vwhy = zero
+    vdrawn = false
+    vframe = false
+    vsleep = 0
+    vstep = 0
+    vskip = 0
+    vstate = Vs.Running
+    return true
+}
+fn vpush(v: i128) {
+    if vsp < STACK {
+        vst[vsp] = v
+        vsp += 1
+    } else { vm_break("computation too deep") }
+}
+fn vpop() -> i128 {
+    if vsp == 0 { return 0 }
+    vsp -= 1
+    return vst[vsp]
+}
+fn vread(a: i128) -> u64 {
+    if 0 <= a < CELLS { return vmem[a] }
+    vm_break("access outside the program's memory")
+    return 0
+}
+fn vwrite(a: i128, v: i128) {
+    if data_low <= a < CELLS { vmem[a] = wrap(v) } else { vm_break("write outside the program's memory") }
+}
+const data_low = 16
+fn as_signed(v: u64) -> i128 { return wrap(v, i64) }
+fn vfloat() -> f64 { return float_from_bits(wrap(vpop(), u64)) }
+fn push_float(v: f64) { vpush(float_bits(v)) }
+// Text produced by the program: console, or a Text variable (240 bytes, then the length)
+fn vm_emit(to_text: bool, dest: i128, t: Text) {
+    if not to_text {
+        for c in t.buf[0..t.len] { say_out(c) }
+        return
+    }
+    for c in t.buf[0..t.len] { vm_text_byte(dest, c) }
+}
+fn vm_text_byte(dest: i128, c: u8) {
+    let d = clamp(dest, 0..=CELLS)
+    let n = vread(d + 240)
+    if n < 240 {
+        vwrite(d + n, c)
+        vwrite(d + 240, n + 1)
+    }
+}
+fn vm_out(kind_: u32, to_text: bool) {
+    var t: Text = zero
+    if kind_ == 0 {                        // bytes: address, length
+        let n = clamp(vpop(), 0..=CELLS)
+        let a = clamp(vpop(), 0..=CELLS)
+        let dest: i128 = if to_text { vpop() } else { 0 }
+        for i in 0..n {
+            let c: u8 = clamp(vread(a + i))
+            if to_text { vm_text_byte(dest, c) } else { say_out(c) }
+            if vstate == Vs.Broken { return }
+        }
+        return
+    }
+    if kind_ == 4 {
+        say_out('\n')
+        return
+    }
+    if kind_ == 3 { text_f64(mut t, vfloat()) } else {
+        let v = vpop()
+        if kind_ == 2 { text_bool(mut t, v != 0) } else { big_text(mut t, v) }
+    }
+    vm_emit(to_text, if to_text { vpop() } else { 0 }, t)
+}
+fn move_cells(to: 0..=CELLS, from: 0..=CELLS, n: u32) {
+    var s: 0..=CELLS = from
+    var d: 0..=CELLS = to
+    if from >= to {
+        for _ in 0..n { if s < CELLS and d < CELLS {
+            vmem[d] = vmem[s]
+            s += 1
+            d += 1
+        } }
+        return
+    }
+    s = clamp(from + n)
+    d = clamp(to + n)
+    for _ in 0..n { if s > 0 and d > 0 {
+        s -= 1
+        d -= 1
+        vmem[d] = vmem[s]
+    } }
+}
+fn swap_cells(a: 0..CELLS, b: 0..CELLS) {
+    let v = vmem[a]
+    vmem[a] = vmem[b]
+    vmem[b] = v
+}
+fn compare_ints(op: B, a: i128, b: i128) -> bool {
+    return match op {
+        B.Eq, B.NEq => a == b
+        B.Ne, B.NNe => a != b
+        B.Lt, B.NLt => a < b
+        B.Le, B.NLe => a <= b
+        B.Gt, B.NGt => a > b
+        else => a >= b
+    }
+}
+fn vm_fail(c: u16, why: []u8) {            // fallback planned by `else`, or stop
+    if c != 0 { vpc = min(c, CODE) } else { vm_break(why) }
+}
+// Runs at most `budget` instructions.
+fn vm_run(budget: u32) denies all {
+    if vstate != Vs.Running { return }
+    for _ in 0..budget {
+        if vpc >= CODE {
+                    vm_break("unexpected end of code")
+                    return
+                }
+        let i = code[vpc]
+        vpc += 1
+        vcount = clamp(vcount + 1)
+        match i.op {
+            B.Nop => { }
+            B.Line => {
+                vat = clamp(i.a)
+                if vbreaking {
+                    let l = row_of(vat)
+                    let deep_enough = vstep == 1 or vstep == 2 and vcn <= vstep_depth or vstep == 3 and vcn < vstep_depth
+                    if (deep_enough or vbreaks[l]) and vat != vskip and vat >= user_at {
+                        vstate = Vs.Paused
+                        vstep = 0
+                        vskip = vat
+                        vpc -= 1
+                        return
+                    }
+                    vskip = 0
+                }
+            }
+            B.Push => vpush(i.b)
+            B.PushN => vpush(nums[i.a] else 0)
+            B.Lea => vpush(vfp + i.a)
+            B.LdF => vpush(vread(vfp + i.a))
+            B.LdFs => vpush(as_signed(vread(vfp + i.a)))
+            B.StF => vwrite(vfp + i.a, vpop())
+            B.Ld => vpush(vread(vpop()))
+            B.Lds => vpush(as_signed(vread(vpop())))
+            B.St => {
+                let a = vpop()
+                vwrite(a, vpop())
+            }
+            B.Ld2 => {
+                let a = clamp(vpop(), 0..=CELLS)
+                vpush(vread(a))
+                vpush(vread(a + 1))
+            }
+            B.St2 => {
+                let a = clamp(vpop(), 0..=CELLS)
+                let n = vpop()
+                vwrite(a, vpop())
+                vwrite(a + 1, n)
+            }
+            B.AddK => vpush(clamp(vpop(), Whole) + i.b)
+            B.Copy => {
+                // stack: source then destination (destination on top)
+                let to = clamp(vpop(), 0..=CELLS)
+                let from = clamp(vpop(), 0..=CELLS)
+                if from + i.a > CELLS or to + i.a > CELLS {
+                    vm_break("copy outside the program's memory")
+                    return
+                }
+                move_cells(to, from, i.a)
+            }
+            B.Clear => {
+                let to = clamp(vpop(), 0..=CELLS)
+                if to + i.a > CELLS or to < data_low {
+                    vm_break("write outside the program's memory")
+                    return
+                }
+                for k in to..to + i.a { vmem[k] = 0 }
+            }
+            B.Fill => {                    // repeats the first element until the array is full
+                let to = clamp(vpop(), 0..=CELLS)
+                let total = clamp(i.b, 0..=CELLS)
+                if to + total > CELLS or i.a == 0 {
+                    vm_break("write outside the program's memory")
+                    return
+                }
+                for k in to + i.a..to + total { if k >= i.a { vmem[k] = vmem[k - i.a] } }
+            }
+            B.Idx => {
+                let k = vpop()
+                let a = clamp(vpop(), 0..=CELLS)
+                if 0 <= k and k < i.b { vpush(a + clamp(k, 0..=CELLS) * i.a) } else { vm_fail(i.c, "false proof: index out of the array") }
+            }
+            B.IdxV => if i.b == 0 {
+                let k = vpop()
+                let n = vpop()
+                let a = clamp(vpop(), 0..=CELLS)
+                if 0 <= k and k < n { vpush(a + clamp(k, 0..=CELLS) * i.a) } else { vm_fail(i.c, "false proof: index out of the slice") }
+            } else {
+                let hi = vpop()
+                let lo = vpop()
+                let n = vpop()
+                let a = clamp(vpop(), 0..=CELLS)
+                if 0 <= lo and lo <= hi and hi <= n {
+                    vpush(a + clamp(lo, 0..=CELLS) * i.a)
+                    vpush(clamp(hi, Whole) - clamp(lo, Whole))
+                } else { vm_fail(i.c, "false proof: invalid slice") }
+            }
+            B.LdIdx => {                   // loop `for x in t`: the index is always valid
+                let k = clamp(vpop(), 0..=CELLS)
+                vpush(clamp(vpop(), 0..=CELLS) + k * i.a)
+            }
+            B.Cut2 => {
+                let v = vpop()
+                _ = vpop()
+                vpush(v)
+            }
+            B.Add => {
+                let b = clamp(vpop(), Whole)
+                vpush(clamp(vpop(), Whole) + b)
+            }
+            B.Sub => {
+                let b = clamp(vpop(), Whole)
+                vpush(clamp(vpop(), Whole) - b)
+            }
+            B.Mul => {
+                let b = vpop()
+                vpush(times(vpop(), b))
+            }
+            B.MulW => {
+                let b: u64 = wrap(vpop())
+                let a: u64 = wrap(vpop())
+                vpush(wrap(a * b, u64))
+            }
+            B.Div, B.Mod => {
+                let b = vpop()
+                let a = vpop()
+                if b == 0 { vm_fail(i.c, "false proof: division by zero") } else { vpush(if i.op == B.Div { floor_div(a, b) } else { floor_mod(a, b) }) }
+            }
+            B.Shl => {
+                let b = clamp(vpop(), 0..=127)
+                vpush(shift_left(vpop(), b))
+            }
+            B.Shr => {
+                let b = clamp(vpop(), 0..=127)
+                vpush(vpop() >> b)
+            }
+            B.And => {
+                let b = vpop()
+                vpush(vpop() & b)
+            }
+            B.Or => {
+                let b = vpop()
+                vpush(vpop() | b)
+            }
+            B.Xor => {
+                let b = vpop()
+                vpush(vpop() ^ b)
+            }
+            B.Neg => vpush(-clamp(vpop(), Whole))
+            B.Inv => vpush(-1 - clamp(vpop(), Whole))
+            B.Not => vpush(if vpop() == 0 { 1 } else { 0 })
+            B.WrapU => {
+                let v = vpop()
+                vpush(if i.a >= 64 { wrap(v, u64) } else { v & (1 << (i.a & 63)) - 1 })
+            }
+            B.WrapS => {
+                let v = vpop()
+                let w_ = i.a & 63
+                if i.a >= 64 { vpush(wrap(v, i64)) } else {
+                    let m = v & (1 << w_) - 1
+                    vpush(if m >> max(w_ - 1, 0) & 1 == 1 { clamp(m - (1 << w_), i128) } else { m })
+                }
+            }
+            B.Clamp => {
+                let t = tys[min(i.a, TYPES)]
+                vpush(max(t.lo, min(t.hi, vpop())))
+            }
+            B.Fit => {
+                let t = tys[min(i.a, TYPES)]
+                let v = vpop()
+                if v < t.lo or v > t.hi { vm_fail(i.c, "false proof: value out of the type") } else { vpush(v) }
+            }
+            B.Check => {
+                let t = tys[min(i.a, TYPES)]
+                let v = vpop()
+                vpush(v)
+                if v < t.lo or v > t.hi {
+                    vm_break("false proof: value out of the type")
+                    return
+                }
+            }
+            B.Min => {
+                let b = vpop()
+                vpush(min(vpop(), b))
+            }
+            B.Max => {
+                let b = vpop()
+                vpush(max(vpop(), b))
+            }
+            B.Abs => vpush(abs(clamp(vpop(), Whole)))
+            B.FAdd, B.FSub, B.FMul, B.FDiv, B.FMin, B.FMax => {
+                let b = vfloat()
+                let a = vfloat()
+                push_float(match i.op {
+                    B.FAdd => a + b
+                    B.FSub => a - b
+                    B.FMul => a * b
+                    B.FDiv => a / b
+                    B.FMin => min(a, b)
+                    else => max(a, b)
+                })
+            }
+            B.FNeg => push_float(-vfloat())
+            B.FAbs => push_float(abs(vfloat()))
+            B.FSqrt => push_float(sqrt(vfloat()))
+            B.Float => {
+                let v = vpop()
+                push_float(if v >= 0 { f64(clamp(v, u64)) } else { f64(clamp(v, i64)) })
+            }
+            B.F32 => push_float(f64(f32(vfloat())))
+            B.Int => vpush(int(vfloat()))
+            B.Eq, B.Ne, B.Lt, B.Le, B.Gt, B.Ge => {
+                let b = vpop()
+                vpush(if compare_ints(i.op, vpop(), b) { 1 } else { 0 })
+            }
+            B.NEq, B.NNe, B.NLt, B.NLe, B.NGt, B.NGe => {
+                let b = vpop()
+                if not compare_ints(i.op, vpop(), b) { vpc = min(i.c, CODE) }
+            }
+            B.FEq, B.FNe, B.FLt, B.FLe, B.FGt, B.FGe => {
+                let b = vfloat()
+                let a = vfloat()
+                let r = match i.op {
+                    B.FEq => a == b
+                    B.FNe => a != b
+                    B.FLt => a < b
+                    B.FLe => a <= b
+                    B.FGt => a > b
+                    else => a >= b
+                }
+                vpush(if r { 1 } else { 0 })
+            }
+            B.StrEq => {
+                let n = vpop()
+                let b = clamp(vpop(), 0..=CELLS)
+                let m = vpop()
+                let a = clamp(vpop(), 0..=CELLS)
+                var same = n == m
+                if same { for k in 0..clamp(n, 0..=CELLS) { if vread(a + k) != vread(b + k) {
+                    same = false
+                    break
+                } } }
+                vpush(if same { 1 } else { 0 })
+            }
+            B.Jmp => vpc = min(i.c, CODE)
+            B.Jz => { if vpop() == 0 { vpc = min(i.c, CODE) } }
+            B.Jnz => { if vpop() != 0 { vpc = min(i.c, CODE) } }
+            B.Unwrap => {
+                let a = clamp(vpop(), 0..=CELLS)
+                if vread(a + i.a) != 0 { vpush(a) } else { vm_fail(i.c, "false proof: value absent") }
+            }
+            B.Dup => vpush(vst[vsp - 1 - i.a] else 0)
+            B.Pop => vsp = clamp(vsp - i.a)
+            B.Mark => vwrite(vfp + i.a, vsp)
+            B.Cut => vsp = clamp(vread(vfp + i.a), 0..=STACK)
+            B.Call => {
+                if i.a >= INSTS {
+                    vm_break("this cannot be called")
+                    return
+                }
+                let q = insts[i.a]
+                let n = clamp(q.args, 0..=100)
+                if vcn >= CALLS or vtop + q.frame + 8 > CELLS {
+                    vm_break("program memory exhausted: too many nested calls")
+                    return
+                }
+                let base_ = clamp(vsp - n, 0..=STACK)
+                vcalls[vcn] = [vpc, vfp, base_, vinst]
+                vcn += 1
+                vfp = vtop
+                vtop = clamp(vtop + q.frame)
+                for k in 0..n { if vfp + k < CELLS { vmem[vfp + k] = wrap(vst[base_ + k] else 0) } }
+                vsp = base_
+                vpc = q.entry
+                vinst = i.a
+            }
+            B.Ret, B.RetAgg => {
+                if i.op == B.RetAgg {      // copies the result to the address given by the caller
+                    let from = clamp(vpop(), 0..=CELLS)
+                    let to = clamp(vread(vfp), 0..=CELLS)
+                    if from + i.a > CELLS or to + i.a > CELLS {
+                    vm_break("copy outside the program's memory")
+                    return
+                }
+                    move_cells(to, from, i.a)
+                }
+                if vcn == 0 {
+                    vm_break("return not possible")
+                    return
+                }
+                let n: 0..=2 = if i.op == B.Ret { clamp(i.a) } else { 0 }
+                let hi = if n > 1 { vpop() } else { 0 }
+                let lo = if n > 0 { vpop() } else { 0 }
+                vcn -= 1
+                let c = vcalls[vcn]
+                vsp = clamp(c[2])
+                if n > 0 { vpush(lo) }
+                if n > 1 { vpush(hi) }
+                vtop = vfp
+                vfp = clamp(c[1])
+                vpc = clamp(c[0])
+                vinst = clamp(c[3])
+            }
+            B.Native => {
+                vm_native(i.a)
+                if vstate == Vs.Waiting { return }
+            }
+            B.Out => vm_out(i.a, i.b == 1)
+            B.OutEnum => {
+                let r = recs[min(i.a, 199)]
+                let k = clamp(vpop(), 0..=300)
+                var t: Text = zero
+                if k < r.count { sym_text(mut t, membs[min(r.first + k, 1999)].s) }
+                vm_emit(i.b == 1, if i.b == 1 { vpop() } else { 0 }, t)
+            }
+            B.Swap => {
+                let b = clamp(vpop(), 0..=CELLS)
+                let a = clamp(vpop(), 0..=CELLS)
+                if a + i.a > CELLS or b + i.a > CELLS {
+                    vm_break("swap outside the program's memory")
+                    return
+                }
+                for k in 0..i.a { swap_cells(clamp(a + k), clamp(b + k)) }
+            }
+            B.PopCount => vpush(popcount(wrap(vpop(), u64)))
+            B.Clz => vpush(clz(wrap(vpop(), u64)))
+            B.Ctz => vpush(ctz(wrap(vpop(), u64)))
+            B.Rotl => {
+                let k = clamp(vpop(), 0..=63)
+                let v = vpop()
+                if i.a == 32 {
+                    let x: u32 = wrap(v)
+                    vpush(rotl(x, k & 31))
+                } else {
+                    let x: u64 = wrap(v)
+                    vpush(rotl(x, k))
+                }
+            }
+            B.Bump => {
+                let a = vfp + i.a
+                vwrite(a, clamp(as_signed(vread(a)), Whole) + i.b)
+            }
+            B.Trap => {
+                if i.a == 0 { vstate = Vs.Done } else { vm_break("false proof: location judged unreachable") }
+                return
+            }
+        }
+        if vstate == Vs.Broken { return }
+    }
+}
+var vbreaking: bool = false                // at least one breakpoint, or step by step
+
+// ---------------------------------------------------------------- canvas and inputs: the program's only window on the world
+fn dot(x: i128, y: i128, c: u32) { if 0 <= x < VW and 0 <= y < VH { vcanvas[y][x] = 0xFF000000 | c } }
+fn native_id(s: []u8) -> u32 {
+    for f in 0..fun_n { if funs[f].native != 0 {
+        let q = syms[nds[funs[f].node].s]
+        if q.at + q.len <= SRC { if bytes_equal(bsrc[q.at..q.at + q.len], s) { return funs[f].native } }
+    } }
+    return 0
+}
+const NATIVES: [16]str = ["clear_screen", "draw_pixel", "draw_rect", "draw_disc", "draw_line", "draw_text", "next_frame", "key_down", "mouse_x", "mouse_y", "mouse_down", "random", "millis", "sleep", "", ""]
+var native_of: [FUNS + 1]0..=16 = zero     // function -> number above
+fn link_natives() {
+    for f in 0..=FUNS { native_of[f] = 16 }
+    for k in 0..14 {
+        let n = native_id(NATIVES[k])
+        if n != 0 and n <= FUNS { native_of[n] = clamp(k) }
+    }
+}
+fn small(v: i128) -> -100000..=100000 { return clamp(v) }
+fn vm_native(id: u32) {
+    let k = native_of[min(id, FUNS)]
+    match k {
+        0 => {
+            let c: u32 = wrap(vpop())
+            for y in 0..VH { for x in 0..VW { vcanvas[y][x] = 0xFF000000 | c } }
+            vdrawn = true
+        }
+        1 => {
+            let c: u32 = wrap(vpop())
+            let y = vpop()
+            dot(vpop(), y, c)
+            vdrawn = true
+        }
+        2 => {
+            let c: u32 = wrap(vpop())
+            let h = small(vpop())
+            let w_ = small(vpop())
+            let y = small(vpop())
+            let x = small(vpop())
+            for j in max(y, 0)..min(y + h, VH) { for i in max(x, 0)..min(x + w_, VW) { vcanvas[j][i] = 0xFF000000 | c } }
+            vdrawn = true
+        }
+        3 => {
+            let c: u32 = wrap(vpop())
+            let r = clamp(small(vpop()), 0..=2000)
+            let y = small(vpop())
+            let x = small(vpop())
+            for j in max(y - r, 0)..min(y + r + 1, VH) { for i in max(x - r, 0)..min(x + r + 1, VW) {
+                let dx = i - x
+                let dy = j - y
+                let d = dx * dx + dy * dy
+                if d <= r * r { vcanvas[j][i] = 0xFF000000 | c } else if d <= r * r + 2 * r { vcanvas[j][i] = half_mix(vcanvas[j][i], c) }
+            } }
+            vdrawn = true
+        }
+        4 => {
+            let c: u32 = wrap(vpop())
+            let y1 = small(vpop())
+            let x1 = small(vpop())
+            var y = small(vpop())
+            var x = small(vpop())
+            let dx = abs(x1 - x)
+            let dy = abs(y1 - y)
+            let n = min(max(dx, dy), 4000)
+            let x0 = x
+            let y0 = y
+            for i in 0..=n {
+                x = small(x0 + (x1 - x0) * i / max(n, 1))
+                y = small(y0 + (y1 - y0) * i / max(n, 1))
+                dot(x, y, c)
+            }
+            vdrawn = true
+        }
+        5 => {
+            let c: u32 = wrap(vpop())
+            let n = clamp(vpop(), 0..=120)
+            let a = clamp(vpop(), 0..=CELLS)
+            let y = small(vpop())
+            var x = small(vpop())
+            var t: Text = zero
+            for i in 0..n { text_push(mut t, clamp(vread(a + i))) }
+            var i = 0
+            while i < t.len and i < 240 {
+                let d = mono_glyph(t, i)
+                draw_mono(x, y, d.glyph_, c)
+                x = small(x + 8)
+                i = clamp(i + max(d.size, 1), 0..=240)
+            }
+            vdrawn = true
+        }
+        6 => {
+            vframe = true
+            vdrawn = true
+            vstate = Vs.Waiting
+        }
+        7 => {
+            let q = clamp(vpop(), 0..=7)
+            vpush(if vin.keys[q] { 1 } else { 0 })
+        }
+        8 => vpush(vin.x)
+        9 => vpush(vin.y)
+        10 => vpush(if vin.down { 1 } else { 0 })
+        11 => {
+            let n = clamp(vpop(), 1..=0xFFFFFFFF)
+            vseed = vseed ^ wrap(vseed << 13, u64)
+            vseed = vseed ^ vseed >> 7
+            vseed = vseed ^ wrap(vseed << 17, u64)
+            vpush((vseed >> 20) % n)
+        }
+        12 => vpush(vmillis)
+        13 => {
+            vsleep = clamp(vmillis + clamp(vpop(), 0..=60000))
+            vstate = Vs.Waiting
+        }
+        else => vm_break("function missing")
+    }
+}
+fn half_mix(a: u32, b: u32) -> u32 { return 0xFF000000 | (a >> 1 & 0x7F7F7F) + (b >> 1 & 0x7F7F7F) }

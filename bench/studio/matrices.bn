@@ -1,0 +1,16 @@
+const N = 120
+var a: [N][N]f64 = zero
+var b: [N][N]f64 = zero
+var c: [N][N]f64 = zero
+fn main() {
+    for i in 0..N { for j in 0..N {
+        a[i][j] = f64(i + j) * 0.5
+        b[i][j] = f64(i) - f64(j)
+    } }
+    for r in 0..20 { for i in 0..N { for j in 0..N {
+        var s = 0.0
+        for k in 0..N { s += a[i][k] * b[k][j] }
+        c[i][j] = s
+    } } }
+    print("{c[17][33]}")
+}

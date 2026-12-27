@@ -1,0 +1,871 @@
+// Borne in Borne: parser. Recursive descent whose depth is proven by `decreases`.
+const NODS = 22000
+const DEEP = 160
+type Nid = 0..=NODS                        // 0 : absent
+type Deep = 0..=DEEP
+
+enum K {
+    Nothing, Import, Const, TypeD, Struct, Enum, Variant, Global, Fn, Param, Member,
+    TName, TRange, TOpt, TSlice, TArr,
+    Block, Let, While, For, Assign, Do, Return, Break, Continue, Prove, If, Match, Arm, PText, PVar, PInt,
+    Int, Float, Bool, Str, Interp, None, Zero, Array, Repeat, Name, Field, Index, Slice, Call, Arg, Else, And, Or, Not, Cmp, Bin, Neg, Inv
+}
+struct Nd { k: K, op: T, flag: bool, a: Nid, b: Nid, c: Nid, d: Nid, next: Nid, s: Sym, v: u32, at: At, from: At, to: At }
+var nds: [NODS + 1]Nd = zero
+var nd_n: Nid = 0
+var pt: 0..=TOKS = 0                       // current token
+var pt_end: 0..=TOKS = 0                   // last token (Eof)
+var stuck: bool = false                    // syntax error: stop advancing
+
+fn kind() -> T {
+    if stuck { return T.Eof }
+    return (toks[pt] else return T.Eof).k
+}
+fn here() -> At { return (toks[pt] else return 0).at }
+fn kind_at(k: 0..=4) -> T { return if stuck { T.Eof } else { (toks[pt + k] else return T.Eof).k } }
+fn step_tok() { if pt < pt_end { pt = clamp(pt + 1) } }
+fn is(k: T) -> bool { return kind() == k }
+fn eat(k: T) -> bool {
+    if kind() != k { return false }
+    step_tok()
+    return true
+}
+fn last_end() -> At { return if pt > 0 { toks[pt - 1].end } else { 0 } }
+fn token_text(mut t: Text, i: 0..=TOKS) {
+    let k = toks[i] else return
+    if k.k == T.Nl { text_str(mut t, "end of line") } else if k.k == T.Eof { text_str(mut t, "end of file") } else if k.at <= k.end { text_str(mut t, bsrc[k.at..min(k.end, k.at + 40)]) }
+}
+fn syntax(msg: []u8, help: []u8) {
+    if stuck { return }
+    let k = toks[pt] else return
+    failed = false
+    complain(10, k.at, k.end, msg, help)
+    failed = false
+    stuck = true
+}
+fn expected(what: []u8, help: []u8) {
+    if stuck { return }
+    var m: Text = zero
+    text_str(mut m, what)
+    text_str(mut m, " expected, found `")
+    token_text(mut m, pt)
+    text_str(mut m, "`")
+    syntax(m.buf[0..m.len], help)
+}
+fn need(k: T, name: []u8) {
+    if not eat(k) {
+        var m: Text = zero
+        text_str(mut m, "`")
+        text_str(mut m, name)
+        text_str(mut m, "`")
+        expected(m.buf[0..m.len], "")
+    }
+}
+fn ident() -> Sym {
+    if kind() != T.Name {
+        expected("name", "")
+        return 0
+    }
+    let s = (toks[pt] else return 0).v
+    step_tok()
+    return clamp(s)
+}
+fn nls() { while kind() == T.Nl and pt < pt_end { pt = clamp(pt + 1) } }
+fn end_line_() {
+    if kind() == T.Nl { step_tok() } else if kind() != T.RBrace and kind() != T.Eof { expected("end of statement", "one statement per line") }
+}
+fn word_is(s: []u8) -> bool {              // words reserved only in some places: step, reversed, repeat...
+    if kind() != T.Name { return false }
+    let k = toks[pt] else return false
+    return k.at <= k.end and bytes_equal(bsrc[k.at..k.end], s)
+}
+fn node(k: K, at: At) -> Nid {
+    if nd_n >= NODS {
+        syntax("program too long for the studio", "split it into several programs")
+        return NODS
+    }
+    nd_n += 1
+    nds[nd_n] = zero
+    nds[nd_n].k = k
+    nds[nd_n].at = at
+    nds[nd_n].from = at
+    nds[nd_n].to = at
+    return nd_n
+}
+struct List { first: Nid, last: Nid }
+fn append(mut l: List, n: Nid) {
+    if l.first == 0 { l.first = n } else { nds[l.last].next = n }
+    l.last = n
+}
+fn close_node(n: Nid) -> Nid {
+    nds[n].to = last_end()
+    return n
+}
+
+// ---------------------------------------------------------------- types
+fn p_type(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let p = here()
+    if eat(T.Quest) {
+        let n = node(K.TOpt, p)
+        nds[n].a = p_type(deep - 1)
+        return close_node(n)
+    }
+    if is(T.Secret) or is(T.Atomic) { syntax("`secret` does not exist in the studio", "it serves the system's keys: use the compiler on a computer") }
+    if eat(T.LBrack) {
+        if eat(T.RBrack) {
+            let n = node(K.TSlice, p)
+            nds[n].a = p_type(deep - 1)
+            return close_node(n)
+        }
+        let n = node(K.TArr, p)
+        nds[n].a = p_expr(deep - 1, false)
+        need(T.RBrack, "]")
+        nds[n].b = p_type(deep - 1)
+        return close_node(n)
+    }
+    if is(T.Name) {
+        let q = kind_at(1)
+        if q != T.Range and q != T.RangeEq and q != T.Plus and q != T.Minus and q != T.Star and q != T.Slash {
+            let n = node(K.TName, p)
+            nds[n].s = ident()
+            return close_node(n)
+        }
+    }
+    let lo = p_bin(deep - 1, 4)
+    if is(T.Range) or is(T.RangeEq) {
+        let n = node(K.TRange, p)
+        nds[n].a = lo
+        nds[n].flag = is(T.RangeEq)
+        step_tok()
+        nds[n].b = p_bin(deep - 1, 4)
+        return close_node(n)
+    }
+    expected("type", "examples: u8, 0..100, [16]u32, []u8, ?i32, str")
+    return 0
+}
+fn too_deep() -> Nid {
+    syntax("code nested too deep", "split into several functions")
+    return 0
+}
+
+// ---------------------------------------------------------------- expressions
+fn level_of(k: T) -> 0..=6 {
+    return match k {
+        T.Pipe => 1
+        T.Caret => 2
+        T.Amp => 3
+        T.Shl, T.Shr => 4
+        T.Plus, T.Minus => 5
+        T.Star, T.Slash, T.Percent => 6
+        else => 0
+    }
+}
+// Binary operators of priority >= low (from 0 to 6)
+fn p_bin(deep: Deep, low: 0..=7) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    // prefix signs
+    var signs: [8]T = [T.Eof repeat 8]
+    var where_: [8]At = zero
+    var n: 0..=8 = 0
+    while (is(T.Minus) or is(T.Tilde)) and n < 8 {
+        signs[n] = kind()
+        where_[n] = here()
+        step_tok()
+        n += 1
+    }
+    var e = p_atom(deep - 1)
+    while n > 0 {
+        n -= 1
+        let k = nds[e].k
+        if signs[n] == T.Minus and k == K.Int {
+            let v = nums[nds[e].v] else 0
+            nds[e].v = add_num(clamp(-clamp(v, Wide), i128))
+            nds[e].from = where_[n]
+            nds[e].at = where_[n]
+        } else if signs[n] == T.Minus and k == K.Float {
+            let v = nums[nds[e].v] else 0
+            nds[e].v = add_num(float_bits(-float_from_bits(clamp(v))))
+            nds[e].from = where_[n]
+            nds[e].at = where_[n]
+        } else {
+            let u = node(if signs[n] == T.Minus { K.Neg } else { K.Inv }, where_[n])
+            nds[u].a = e
+            e = close_node(u)
+        }
+    }
+    while true {
+        let op = kind()
+        let l = level_of(op)
+        if l == 0 or l < low { return e }
+        let p = here()
+        step_tok()
+        let r = p_bin(deep - 1, l + 1)
+        let b = node(K.Bin, p)
+        nds[b].op = op
+        nds[b].a = e
+        nds[b].b = r
+        nds[b].from = nds[e].from
+        e = close_node(b)
+    }
+}
+fn is_cmp(k: T) -> bool { return k == T.Eq or k == T.Ne or k == T.Lt or k == T.Le or k == T.Gt or k == T.Ge }
+fn p_cmp(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    var e = p_bin(deep - 1, 1)
+    var out: Nid = 0
+    while is_cmp(kind()) {
+        let op = kind()
+        let p = here()
+        step_tok()
+        let r = p_bin(deep - 1, 1)
+        let c = node(K.Cmp, p)
+        nds[c].op = op
+        nds[c].a = e
+        nds[c].b = r
+        nds[c].from = nds[e].from
+        nds[c].to = last_end()
+        if out == 0 { out = c } else {     // a < b < c
+            let j = node(K.And, p)
+            nds[j].a = out
+            nds[j].b = c
+            nds[j].from = nds[out].from
+            out = close_node(j)
+        }
+        e = r
+    }
+    return if out != 0 { out } else { e }
+}
+fn p_logic(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    var either: Nid = 0
+    var or_at: At = 0
+    while true {
+        var both_: Nid = 0
+        var and_at: At = 0
+        while true {
+            var nots: 0..=60 = 0
+            var first_not: At = 0
+            while is(T.Not) and nots < 60 {
+                if nots == 0 { first_not = here() }
+                nots += 1
+                step_tok()
+            }
+            var e = p_cmp(deep - 1)
+            while nots > 0 {
+                nots -= 1
+                let n = node(K.Not, first_not)
+                nds[n].a = e
+                e = close_node(n)
+            }
+            if both_ == 0 { both_ = e } else {
+                let j = node(K.And, and_at)
+                nds[j].a = both_
+                nds[j].b = e
+                nds[j].from = nds[both_].from
+                both_ = close_node(j)
+            }
+            and_at = here()
+            if not eat(T.And) { break }
+        }
+        if either == 0 { either = both_ } else {
+            let j = node(K.Or, or_at)
+            nds[j].a = either
+            nds[j].b = both_
+            nds[j].from = nds[either].from
+            either = close_node(j)
+        }
+        or_at = here()
+        if not eat(T.Or) { break }
+    }
+    return either
+}
+fn p_expr(deep: Deep, noelse: bool) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let e = p_logic(deep - 1)
+    if noelse or not is(T.Else) { return e }
+    let n = node(K.Else, here())
+    step_tok()
+    nds[n].a = e
+    nds[n].from = nds[e].from
+    let p = here()
+    if is(T.LBrace) { nds[n].b = p_block(deep - 1) } else {
+        let h = node(K.Block, p)
+        if is(T.Return) or is(T.Break) or is(T.Continue) { nds[h].a = p_jump(deep - 1) } else {
+            let x = p_expr(deep - 1, false)
+            let d = node(K.Do, nds[x].from)
+            nds[d].a = x
+            nds[h].a = close_node(d)
+        }
+        nds[n].b = close_node(h)
+    }
+    return close_node(n)
+}
+fn p_atom(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let p = here()
+    let k = kind()
+    let v = (toks[pt] else return 0).v
+    var e: Nid = 0
+    match k {
+        T.Int, T.Float => {
+            e = node(if k == T.Int { K.Int } else { K.Float }, p)
+            nds[e].v = v
+            step_tok()
+            _ = close_node(e)
+        }
+        T.Name => {
+            e = node(K.Name, p)
+            nds[e].s = clamp(v)
+            step_tok()
+            _ = close_node(e)
+        }
+        T.True, T.False => {
+            e = node(K.Bool, p)
+            nds[e].flag = k == T.True
+            step_tok()
+            _ = close_node(e)
+        }
+        T.None, T.Zero => {
+            e = node(if k == T.None { K.None } else { K.Zero }, p)
+            step_tok()
+            _ = close_node(e)
+        }
+        T.LPar => {
+            step_tok()
+            e = p_expr(deep - 1, false)
+            need(T.RPar, ")")
+            nds[e].from = min(nds[e].from, p)
+            nds[e].to = last_end()
+        }
+        T.Open => e = p_text(deep - 1)
+        T.If => e = p_if(deep - 1)
+        T.Match => e = p_match(deep - 1)
+        T.LBrack => {
+            step_tok()
+            if is(T.RBrack) { syntax("empty array not allowed", "") }
+            let first = p_expr(deep - 1, false)
+            if word_is("repeat") {
+                step_tok()
+                e = node(K.Repeat, p)
+                nds[e].a = first
+                nds[e].b = p_expr(deep - 1, false)
+            } else {
+                var l: List = zero
+                append(mut l, first)
+                while eat(T.Comma) {
+                    if is(T.RBrack) { break }
+                    append(mut l, p_expr(deep - 1, false))
+                }
+                e = node(K.Array, p)
+                nds[e].a = l.first
+            }
+            need(T.RBrack, "]")
+            _ = close_node(e)
+        }
+        else => {
+            expected("expression", "")
+            return 0
+        }
+    }
+    // suffixes: field, index, slice, call
+    while true {
+        let q = here()
+        let from = nds[e].from
+        if eat(T.Dot) {
+            let n = node(K.Field, q)
+            nds[n].a = e
+            nds[n].s = ident()
+            nds[n].from = from
+            e = close_node(n)
+        } else if eat(T.LBrack) {
+            var lo: Nid = 0
+            if not is(T.Range) and not is(T.RangeEq) { lo = p_expr(deep - 1, false) }
+            let n = node(K.Index, q)
+            nds[n].a = e
+            nds[n].b = lo
+            nds[n].from = from
+            if is(T.Range) or is(T.RangeEq) {
+                nds[n].k = K.Slice
+                nds[n].flag = is(T.RangeEq)
+                step_tok()
+                if not is(T.RBrack) { nds[n].c = p_expr(deep - 1, false) }
+            }
+            need(T.RBrack, "]")
+            e = close_node(n)
+        } else if eat(T.LPar) {
+            let n = node(K.Call, q)
+            nds[n].a = e
+            nds[n].from = from
+            var l: List = zero
+            var count: 0..=100 = 0
+            let casts = nds[e].k == K.Name and (nds[e].s == S_WRAP or nds[e].s == S_CLAMP or nds[e].s == S_FIT)
+            while not is(T.RPar) and not is(T.Eof) {
+                let a = node(K.Arg, here())
+                if is(T.Name) and kind_at(1) == T.Colon {
+                    nds[a].s = ident()
+                    step_tok()
+                }
+                nds[a].flag = eat(T.Mut)
+                nds[a].a = if casts and count == 1 { p_type(deep - 1) } else { p_expr(deep - 1, false) }
+                append(mut l, close_node(a))
+                count = clamp(count + 1)
+                if not is(T.RPar) { need(T.Comma, ",") }
+            }
+            need(T.RPar, ")")
+            nds[n].b = l.first
+            e = close_node(n)
+        } else { return e }
+    }
+}
+fn p_text(deep: Deep) -> Nid decreases deep {              // "x = {x}"
+    if deep == 0 { return too_deep() }
+    let p = here()
+    step_tok()
+    var l: List = zero
+    var holes = false
+    while not is(T.Close) and not is(T.Eof) {
+        if is(T.Text) {
+            let s = node(K.Str, here())
+            nds[s].v = (toks[pt] else return 0).v
+            step_tok()
+            append(mut l, close_node(s))
+        } else {
+            need(T.LHole, "{{")
+            holes = true
+            append(mut l, p_expr(deep - 1, false))
+            need(T.RHole, "}}")
+        }
+    }
+    need(T.Close, "\"")
+    if not holes and l.first != 0 {
+        nds[l.first].from = p
+        nds[l.first].at = p
+        return close_node(l.first)
+    }
+    let n = node(K.Interp, p)
+    nds[n].a = l.first
+    return close_node(n)
+}
+
+// ---------------------------------------------------------------- instructions
+fn p_jump(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let k = kind()
+    let n = node(if k == T.Return { K.Return } else if k == T.Break { K.Break } else { K.Continue }, here())
+    step_tok()
+    let q = kind()
+    if k == T.Return and q != T.Nl and q != T.RBrace and q != T.RPar and q != T.Comma and q != T.RBrack and q != T.Eof and q != T.RHole { nds[n].a = p_expr(deep - 1, false) }
+    return close_node(n)
+}
+fn p_block(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let n = node(K.Block, here())
+    need(T.LBrace, "{{")
+    var l: List = zero
+    nls()
+    while not is(T.RBrace) {
+        if is(T.Eof) {
+            if not stuck {
+                syntax("missing `}}`", "")
+                if diag_n > 0 {
+                    text_str(mut diags[diag_n - 1].help, "block opened on line ")
+                    text_nat(mut diags[diag_n - 1].help, line_in(nds[n].at))
+                }
+            }
+            return n
+        }
+        append(mut l, p_stmt(deep - 1))
+        nls()
+    }
+    step_tok()
+    nds[n].a = l.first
+    return close_node(n)
+}
+fn p_if(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let n = node(K.If, here())
+    need(T.If, "if")
+    if eat(T.Let) {
+        nds[n].s = ident()
+        need(T.Set, "=")
+    }
+    nds[n].a = p_expr(deep - 1, true)
+    nds[n].b = p_block(deep - 1)
+    let back_ = pt
+    nls()
+    if eat(T.Else) {
+        if is(T.If) {
+            let b = node(K.Block, here())
+            nds[b].a = p_if(deep - 1)
+            nds[n].c = close_node(b)
+        } else { nds[n].c = p_block(deep - 1) }
+    } else if not stuck { pt = back_ }
+    return close_node(n)
+}
+fn p_match(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let n = node(K.Match, here())
+    need(T.Match, "match")
+    nds[n].a = p_expr(deep - 1, true)
+    need(T.LBrace, "{{")
+    var arms: List = zero
+    nls()
+    while not is(T.RBrace) and not is(T.Eof) {
+        let m = node(K.Arm, here())
+        if not eat(T.Else) {
+            var l: List = zero
+            append(mut l, p_pattern(deep - 1))
+            while eat(T.Comma) { append(mut l, p_pattern(deep - 1)) }
+            nds[m].a = l.first
+        }
+        need(T.Then, "=>")
+        if is(T.LBrace) {
+            nds[m].b = p_block(deep - 1)
+            _ = eat(T.Comma)
+        } else {
+            let b = node(K.Block, here())
+            nds[b].a = p_stmt(deep - 1)
+            nds[m].b = close_node(b)
+        }
+        append(mut arms, close_node(m))
+        nls()
+    }
+    need(T.RBrace, "}}")
+    nds[n].b = arms.first
+    return close_node(n)
+}
+fn p_pattern(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let p = here()
+    if eat(T.Open) {
+        let n = node(K.PText, p)
+        nds[n].v = NODS + 100000           // empty text
+        if is(T.Text) {
+            nds[n].v = (toks[pt] else return 0).v
+            step_tok()
+        }
+        need(T.Close, "\"")
+        return close_node(n)
+    }
+    if is(T.Name) and kind_at(1) == T.Dot and kind_at(2) == T.Name {
+        let n = node(K.PVar, p)
+        nds[n].s = ident()
+        step_tok()
+        nds[n].v = ident()
+        if eat(T.LPar) {
+            nds[n].flag = true
+            var l: List = zero
+            while not is(T.RPar) and not is(T.Eof) {
+                let b = node(K.Name, here())
+                nds[b].s = ident()
+                append(mut l, close_node(b))
+                _ = eat(T.Comma)
+            }
+            need(T.RPar, ")")
+            nds[n].a = l.first
+        }
+        return close_node(n)
+    }
+    let n = node(K.PInt, p)
+    nds[n].a = p_bin(deep - 1, 4)
+    if is(T.Range) or is(T.RangeEq) {
+        nds[n].flag = is(T.RangeEq)
+        step_tok()
+        nds[n].b = p_bin(deep - 1, 4)
+    }
+    return close_node(n)
+}
+fn set_op(k: T) -> ?T {
+    return match k {
+        T.Set => T.Eof
+        T.AddSet => T.Plus
+        T.SubSet => T.Minus
+        T.MulSet => T.Star
+        T.DivSet => T.Slash
+        T.ModSet => T.Percent
+        T.AndSet => T.Amp
+        T.OrSet => T.Pipe
+        T.XorSet => T.Caret
+        T.ShlSet => T.Shl
+        T.ShrSet => T.Shr
+        else => none
+    }
+}
+fn p_stmt(deep: Deep) -> Nid decreases deep {
+    if deep == 0 { return too_deep() }
+    let p = here()
+    let k = kind()
+    match k {
+        T.Let, T.Var => {
+            let n = node(K.Let, p)
+            nds[n].flag = k == T.Var
+            step_tok()
+            nds[n].at = here()
+            nds[n].s = ident()
+            if eat(T.Colon) { nds[n].a = p_type(deep - 1) }
+            need(T.Set, "=")
+            nds[n].b = p_expr(deep - 1, false)
+            _ = close_node(n)
+            end_line_()
+            return n
+        }
+        T.If => return p_if(deep - 1)
+        T.While => {
+            let n = node(K.While, p)
+            step_tok()
+            nds[n].a = p_expr(deep - 1, false)
+            nds[n].b = p_block(deep - 1)
+            return close_node(n)
+        }
+        T.For => {
+            let n = node(K.For, p)
+            step_tok()
+            nds[n].s = ident()
+            if eat(T.Comma) { nds[n].v = ident() }
+            need(T.In, "in")
+            if word_is("reversed") {
+                nds[n].op = T.For
+                step_tok()
+            }
+            nds[n].a = p_expr(deep - 1, false)
+            if is(T.Range) or is(T.RangeEq) {
+                nds[n].flag = is(T.RangeEq)
+                step_tok()
+                nds[n].b = p_expr(deep - 1, false)
+                if word_is("step") {
+                    step_tok()
+                    nds[n].c = p_expr(deep - 1, false)
+                }
+            }
+            nds[n].d = p_block(deep - 1)
+            return close_node(n)
+        }
+        T.Match => {
+            let n = p_match(deep - 1)
+            end_line_()
+            return n
+        }
+        T.Return, T.Break, T.Continue => {
+            let n = p_jump(deep - 1)
+            end_line_()
+            return n
+        }
+        T.Prove => {
+            let n = node(K.Prove, p)
+            step_tok()
+            nds[n].a = p_expr(deep - 1, false)
+            _ = close_node(n)
+            end_line_()
+            return n
+        }
+        T.LBrace => return p_block(deep - 1)
+        else => { }
+    }
+    let e = p_expr(deep - 1, false)
+    if let op = set_op(kind()) {
+        let n = node(K.Assign, p)
+        nds[n].op = op
+        nds[n].a = e
+        step_tok()
+        nds[n].b = p_expr(deep - 1, false)
+        _ = close_node(n)
+        end_line_()
+        return n
+    }
+    let n = node(K.Do, p)
+    nds[n].a = e
+    _ = close_node(n)
+    end_line_()
+    return n
+}
+
+// ---------------------------------------------------------------- declarations
+fn p_members(open: T, close: T) -> Nid {
+    var l: List = zero
+    var i: 0..=1000 = 0
+    need(open, if open == T.LPar { "(" } else { "{{" })
+    nls()
+    while not is(close) and not is(T.Eof) {
+        let m = node(K.Member, here())
+        if open == T.LPar and not (is(T.Name) and kind_at(1) == T.Colon) { nds[m].v = i } else {
+            nds[m].s = ident()
+            need(T.Colon, ":")
+        }
+        nds[m].a = p_type(DEEP)
+        append(mut l, close_node(m))
+        i = clamp(i + 1)
+        _ = eat(T.Comma)
+        nls()
+    }
+    need(close, if open == T.LPar { ")" } else { "}}" })
+    return l.first
+}
+struct Limit_ { node: Nid, e: Nid }
+const LIMITS = 256
+var limits_: [LIMITS]Limit_ = zero         // `within` functions
+var limit_n: 0..=LIMITS = 0
+var froms_: [LIMITS]Limit_ = zero          // `from` functions: e is the list of names
+var from_n: 0..=LIMITS = 0
+fn p_decl(library: bool) -> Nid {
+    let p = here()
+    let durable = word_is("keep") and kind_at(1) == T.Var           // `keep var`: the value outlives the program
+    if durable { step_tok() }
+    let k = kind()
+    if k == T.Import {
+        step_tok()
+        let n = node(K.Import, p)
+        if not is(T.Open) or kind_at(1) != T.Text {
+            syntax("quoted path expected", "")
+            return 0
+        }
+        step_tok()
+        nds[n].v = (toks[pt] else return 0).v
+        step_tok()
+        need(T.Close, "\"")
+        end_line_()
+        return close_node(n)
+    }
+    if k == T.Const or k == T.Var {
+        step_tok()
+        let n = node(if k == T.Const { K.Const } else { K.Global }, here())
+        nds[n].from = p
+        nds[n].flag = durable
+        nds[n].s = ident()
+        if eat(T.Colon) { nds[n].a = p_type(DEEP) } else if k == T.Var { syntax("a global variable must declare its type", "write: var name: u32 = ...") }
+        need(T.Set, "=")
+        nds[n].b = p_expr(DEEP, false)
+        end_line_()
+        return close_node(n)
+    }
+    if k == T.Type {
+        step_tok()
+        let n = node(K.TypeD, here())
+        nds[n].s = ident()
+        need(T.Set, "=")
+        nds[n].a = p_type(DEEP)
+        end_line_()
+        return close_node(n)
+    }
+    if k == T.Struct {
+        step_tok()
+        let n = node(K.Struct, here())
+        nds[n].s = ident()
+        nds[n].a = p_members(T.LBrace, T.RBrace)
+        return close_node(n)
+    }
+    if k == T.Enum {
+        step_tok()
+        let n = node(K.Enum, here())
+        nds[n].s = ident()
+        need(T.LBrace, "{{")
+        var l: List = zero
+        nls()
+        while not is(T.RBrace) and not is(T.Eof) {
+            let v = node(K.Variant, here())
+            nds[v].s = ident()
+            if is(T.LPar) { nds[v].a = p_members(T.LPar, T.RPar) }
+            append(mut l, close_node(v))
+            _ = eat(T.Comma)
+            nls()
+        }
+        need(T.RBrace, "}}")
+        nds[n].a = l.first
+        return close_node(n)
+    }
+    if is(T.Trusted) or is(T.Interrupt) or is(T.Export) or is(T.Atomic) or is(T.Extern) and not library {
+        syntax("reserved for the system", "a studio program touches neither the hardware nor raw memory")
+        return 0
+    }
+    let ext = eat(T.Extern)
+    if not is(T.Fn) {
+        expected("declaration", "at file level: import, const, type, struct, enum, var, fn")
+        return 0
+    }
+    step_tok()
+    let n = node(K.Fn, here())
+    nds[n].flag = ext
+    nds[n].s = ident()
+    if eat(T.LBrack) {
+        var l: List = zero
+        while not is(T.RBrack) and not is(T.Eof) {
+            let t = node(K.Name, here())
+            nds[t].s = ident()
+            append(mut l, close_node(t))
+            _ = eat(T.Comma)
+        }
+        need(T.RBrack, "]")
+        nds[n].d = l.first
+    }
+    need(T.LPar, "(")
+    var ps: List = zero
+    var np: 0..=1000 = 0
+    while not is(T.RPar) and not is(T.Eof) {
+        let q = node(K.Param, here())
+        nds[q].flag = eat(T.Mut)
+        nds[q].at = here()
+        nds[q].s = ident()
+        need(T.Colon, ":")
+        nds[q].a = p_type(DEEP)
+        append(mut ps, close_node(q))
+        np = clamp(np + 1)
+        if not is(T.RPar) { need(T.Comma, ",") }
+    }
+    if np > 16 { complain(405, nds[n].at, last_end(), "more than 16 parameters: group them in a struct", "the proof of dependencies and flow handles at most 16 parameters") }
+    need(T.RPar, ")")
+    nds[n].a = ps.first
+    if eat(T.Arrow) { nds[n].b = p_type(DEEP) }
+    if word_is("decreases") {
+        step_tok()
+        nds[n].v = ident()
+    }
+    if word_is("within") {                 // proven duration: gen.bn checks the limit
+        step_tok()
+        let e = p_expr(DEEP, true)
+        if limit_n < LIMITS {
+            limits_[limit_n] = Limit_(node: n, e: e)
+            limit_n += 1
+        }
+    }
+    if word_is("from") {                   // proven dependencies: checked by flow.bn
+        step_tok()
+        var l: List = zero
+        while true {
+            let x = node(K.Name, here())
+            nds[x].s = ident()
+            append(mut l, close_node(x))
+            if not eat(T.Comma) { break }
+        }
+        if from_n < LIMITS {
+            froms_[from_n] = Limit_(node: n, e: l.first)
+            from_n += 1
+        }
+    }
+    if word_is("denies") {                 // always true here: no hardware is reachable
+        step_tok()
+        capability()
+        while eat(T.Comma) { capability() }
+    }
+    if ext { end_line_() } else { nds[n].c = p_block(DEEP) }
+    return close_node(n)
+}
+fn capability() {
+    if not (word_is("net") or word_is("disk") or word_is("screen") or word_is("power") or word_is("rng") or word_is("all")) {
+        complain(521, here(), here(), "unknown capability", "net, disk, screen, power, rng or all")
+        failed = false
+    }
+    step_tok()
+}
+var decls_: List = zero                    // every declaration, in order
+fn parse_from(first: 0..=TOKS, library: bool) {
+    pt = first
+    pt_end = clamp(tok_n - 1)
+    nls()
+    while not is(T.Eof) and pt < pt_end {
+        let before_ = pt
+        let d = p_decl(library)
+        if d != 0 { append(mut decls_, d) }
+        nls()
+        if pt == before_ or stuck { break }
+    }
+}

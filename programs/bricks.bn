@@ -1,0 +1,81 @@
+// Brick breaker: mouse or arrows, space to play again.
+// No index can leave the wall: proven as you type.
+const COLS = 10
+const ROWS = 6
+const PAD = 64
+
+struct Ball { x: f64, y: f64, dx: f64, dy: f64 }
+
+var wall: [ROWS][COLS]bool = zero
+var score: 0..=60 = 0
+keep var best: 0..=60 = 0              // the best score survives a restart
+var lives: 0..=3 = 3
+
+fn color_of(row: 0..ROWS) -> u32 {
+    let colors: [ROWS]u32 = [0xD4573B, 0xE8864A, 0xF2A33A, 0x6CC38A, 0x4E8FB8, 0x8A5A83]
+    return colors[row]
+}
+fn build() {
+    for r in 0..ROWS { for c in 0..COLS { wall[r][c] = true } }
+    score = 0
+    lives = 3
+}
+// Breaks the brick under the ball, if there is one.
+fn hit(b: Ball) -> bool {
+    if b.y < 30.0 { return false }
+    let r = fit(int(b.y - 30.0) / 16, 0..ROWS) else return false
+    let c = fit(int(b.x) / 40, 0..COLS) else return false
+    if not wall[r][c] { return false }
+    wall[r][c] = false
+    score = clamp(score + 1)
+    best = max(best, score)
+    return true
+}
+fn draw(b: Ball, pad: 0..=WIDTH) {
+    clear_screen(0x10212A)
+    for r in 0..ROWS { for c in 0..COLS {
+        if wall[r][c] { draw_rect(c * 40 + 2, 30 + r * 16, 36, 12, color_of(r)) }
+    } }
+    draw_rect(pad - PAD / 2, 280, PAD, 7, 0xF4F1EA)
+    draw_disc(clamp(int(b.x)), clamp(int(b.y)), 5, 0xF2A33A)
+    var t: Text = zero
+    format(mut t, "score {score}   lives {lives}   best {best}")
+    draw_text(8, 6, t.buf[0..t.len], 0xA9B6B8)
+}
+fn main() {
+    build()
+    var pad: 0..=WIDTH = 200
+    var ball = Ball(x: 200.0, y: 200.0, dx: 1.6, dy: 2.6)
+    var last = mouse_x()
+    while true {
+        if key_down(Button.Left) { pad = clamp(pad - 6) }
+        if key_down(Button.Right) { pad = clamp(pad + 6) }
+        if mouse_x() != last {
+            last = mouse_x()
+            pad = last
+        }
+        ball.x += ball.dx
+        ball.y += ball.dy
+        if ball.x < 5.0 { ball.dx = abs(ball.dx) }
+        if ball.x > 395.0 { ball.dx = -abs(ball.dx) }
+        if ball.y < 26.0 { ball.dy = abs(ball.dy) }
+        if hit(ball) { ball.dy = -ball.dy }
+        let gap = ball.x - f64(pad)
+        if ball.y > 274.0 and ball.y < 286.0 and abs(gap) < 38.0 {
+            ball.dy = -abs(ball.dy)
+            ball.dx = gap / 12.0
+        }
+        if ball.y > 300.0 and lives > 0 {
+            lives = clamp(lives - 1)
+            print("missed: {lives} life/lives left")
+            ball = Ball(x: 200.0, y: 200.0, dx: 1.6, dy: 2.6)
+        }
+        draw(ball, pad)
+        if lives == 0 or score == 60 {
+            draw_text(120, 150, if score == 60 { "you won!" } else { "lost. space: play again" }, 0xF4F1EA)
+            while not key_down(Button.Space) { next_frame() }
+            build()
+        }
+        next_frame()
+    }
+}

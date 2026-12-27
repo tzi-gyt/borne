@@ -1,0 +1,14 @@
+// Tiling: arranges the windows without any overlap.
+// The active window takes the large place, on the left.
+import "extension.bn"
+const GAP = 10
+
+fn on_window(w: Window) -> Place {
+    let inner = max(w.room_w, 400) - GAP * 2
+    let tall = max(w.room_h, 200) - GAP * 2
+    if w.count <= 1 { return Place(x: GAP, y: GAP, w: clamp(inner), h: clamp(tall)) }
+    if w.front { return Place(x: GAP, y: GAP, w: clamp(inner * 3 / 5), h: clamp(tall)) }
+    // the others, one below the other
+    let share = tall / max(w.count - 1, 1)
+    return Place(x: clamp(GAP * 2 + inner * 3 / 5), y: clamp(GAP + w.rank * share), w: clamp(inner * 2 / 5 - GAP), h: clamp(share - GAP))
+}

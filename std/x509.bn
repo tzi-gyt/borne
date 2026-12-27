@@ -1,0 +1,351 @@
+// Borne: X.509 certificates. Strict DER reading and chain verification. Not a single "trusted" line.
+import "crypto.bn"
+
+const ROOTS = embed("roots.bin")           // Mozilla's authorities: digest of the name, type, key
+
+struct Der { tag: u8, at: 0..=65536, end: 0..=65536 }
+
+// Reads a DER element in b[at..end]. Minimal lengths are required; any deviation is a refusal.
+fn der(b: []u8, at: 0..=65536, end: 0..=65536) -> ?Der {
+    if at + 2 > end or end > b.len { return none }
+    let tag = b[at]
+    let l = b[at + 1]
+    var start: 0..=65540 = at + 2
+    var size: 0..=65535 = l
+    if l == 0x81 {
+        size = b[at + 2] else return none
+        if size < 128 { return none }
+        start = at + 3
+    } else if l == 0x82 {
+        let h = b[at + 2] else return none
+        let g = b[at + 3] else return none
+        size = h << 8 | g
+        if size < 256 { return none }
+        start = at + 4
+    } else if l > 127 { return none }
+    if start + size > end { return none }
+    return Der(tag: tag, at: clamp(start), end: clamp(start + size))
+}
+fn der_tag(b: []u8, at: 0..=65536, end: 0..=65536, tag: u8) -> ?Der {
+    let d = der(b, at, end) else return none
+    if d.tag != tag { return none }
+    return d
+}
+fn same(b: []u8, at: 0..=65536, end: 0..=65536, want: []u8) -> bool {
+    if at > end or end > b.len { return false }
+    return bytes_equal(b[at..end], want)
+}
+
+enum KeyKind { None, Rsa, P256, P384 }
+enum SigKind { None, RsaSha256, RsaSha384, RsaSha512, EcSha256, EcSha384 }
+
+struct PubKey { kind: KeyKind, len: 0..=512, data: [512]u8, exponent: u32 }
+
+struct Cert {
+    tbs: Der
+    sig: Der
+    sig_kind: SigKind
+    issuer: Der
+    subject: Der
+    not_before: i64
+    not_after: i64
+    key: PubKey
+    san: Der
+    has_san: bool
+    is_ca: bool
+    path_len: 0..=255
+    server_auth: bool
+    can_sign: bool
+}
+
+fn two_digits(b: []u8, at: nat) -> 0..=99 {
+    let x = b[at] else return 0
+    let y = b[at + 1] else return 0
+    if x < '0' or x > '9' or y < '0' or y > '9' { return 0 }
+    return clamp((x - '0') * 10 + y - '0')
+}
+// Civil date -> seconds since 1970
+fn unix_time(year: 0..10000, month: 1..=12, day: 1..=31, hour: 0..24, minute: 0..60, sec: 0..=60) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = (month + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 719469
+    return days * 86400 + hour * 3600 + minute * 60 + sec
+}
+fn der_time(b: []u8, d: Der) -> ?i64 {
+    var at: 0..=65540 = d.at
+    var year: 0..10000 = 0
+    if d.tag == 0x17 and d.end - d.at == 13 {
+        let y = two_digits(b, at)
+        year = if y < 50 { 2000 + y } else { 1900 + y }
+        at = d.at + 2
+    } else if d.tag == 0x18 and d.end - d.at == 15 {
+        year = two_digits(b, at) * 100 + two_digits(b, at + 2)
+        at = clamp(d.at + 4)
+    } else { return none }
+    if (b[at + 10] else 0) != 'Z' { return none }
+    let mo = two_digits(b, at)
+    let da = two_digits(b, at + 2)
+    if mo < 1 or mo > 12 or da < 1 or da > 31 { return none }
+    return unix_time(year, mo, da, clamp(two_digits(b, at + 4)), clamp(two_digits(b, at + 6)), clamp(two_digits(b, at + 8)))
+}
+
+const OID_RSA = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+const OID_EC = "\x2a\x86\x48\xce\x3d\x02\x01"
+const OID_P256 = "\x2a\x86\x48\xce\x3d\x03\x01\x07"
+const OID_P384 = "\x2b\x81\x04\x00\x22"
+
+fn sig_oid(b: []u8, seq: Der) -> SigKind {
+    let o = der_tag(b, seq.at, seq.end, 6) else return SigKind.None
+    if same(b, o.at, o.end, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b") { return SigKind.RsaSha256 }
+    if same(b, o.at, o.end, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c") { return SigKind.RsaSha384 }
+    if same(b, o.at, o.end, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d") { return SigKind.RsaSha512 }
+    if same(b, o.at, o.end, "\x2a\x86\x48\xce\x3d\x04\x03\x02") { return SigKind.EcSha256 }
+    if same(b, o.at, o.end, "\x2a\x86\x48\xce\x3d\x04\x03\x03") { return SigKind.EcSha384 }
+    return SigKind.None
+}
+fn read_key(b: []u8, spki: Der, mut k: PubKey) -> bool {
+    let alg = der_tag(b, spki.at, spki.end, 0x30) else return false
+    let oid = der_tag(b, alg.at, alg.end, 6) else return false
+    let bits = der_tag(b, alg.end, spki.end, 3) else return false
+    if bits.end <= bits.at + 1 or (b[bits.at] else 1) != 0 { return false }
+    let at: 0..=65536 = clamp(bits.at + 1)
+    if same(b, oid.at, oid.end, OID_RSA) {
+        let seq = der_tag(b, at, bits.end, 0x30) else return false
+        let n = der_tag(b, seq.at, seq.end, 2) else return false
+        let e = der_tag(b, n.end, seq.end, 2) else return false
+        if n.end <= n.at { return false }
+        let skip = if (b[n.at] else 0) == 0 { 1 } else { 0 }
+        let len = n.end - n.at - skip
+        if len < 1 or len > 512 { return false }
+        for i in 0..len { k.data[i] = b[n.at + skip + i] else 0 }
+        k.len = len
+        k.kind = KeyKind.Rsa
+        if e.end - e.at > 4 or e.end <= e.at { return false }
+        k.exponent = 0
+        for i in e.at..e.end { k.exponent = wrap(k.exponent << 8 | (b[i] else 0)) }
+        return true
+    }
+    if not same(b, oid.at, oid.end, OID_EC) { return false }
+    let curve = der_tag(b, oid.end, alg.end, 6) else return false
+    let half: 0..=48 = if same(b, curve.at, curve.end, OID_P256) { 32 } else if same(b, curve.at, curve.end, OID_P384) { 48 } else { 0 }
+    if half == 0 or bits.end - at != half * 2 + 1 or (b[at] else 0) != 4 { return false }
+    for i in 0..half * 2 { k.data[i] = b[at + 1 + i] else 0 }
+    k.len = half * 2
+    k.kind = if half == 32 { KeyKind.P256 } else { KeyKind.P384 }
+    return true
+}
+fn read_extensions(b: []u8, list: Der, mut c: Cert) -> bool {
+    var at = list.at
+    while at < list.end {
+        let e = der_tag(b, at, list.end, 0x30) else return false
+        at = e.end
+        let oid = der_tag(b, e.at, e.end, 6) else return false
+        var v = der(b, oid.end, e.end) else return false
+        var critical = false
+        if v.tag == 1 {
+            critical = (b[v.at] else 0) != 0
+            v = der(b, v.end, e.end) else return false
+        }
+        if v.tag != 4 { return false }
+        if same(b, oid.at, oid.end, "\x55\x1d\x11") {                       // alternative names
+            c.san = der_tag(b, v.at, v.end, 0x30) else return false
+            c.has_san = true
+        } else if same(b, oid.at, oid.end, "\x55\x1d\x13") {                // basic constraints
+            let s = der_tag(b, v.at, v.end, 0x30) else return false
+            if s.at < s.end {
+                let f = der(b, s.at, s.end) else return false
+                if f.tag == 1 {
+                    c.is_ca = (b[f.at] else 0) != 0
+                    if f.end < s.end {
+                        let p = der_tag(b, f.end, s.end, 2) else return false
+                        if p.end - p.at != 1 { return false }
+                        c.path_len = b[p.at] else 0
+                    }
+                }
+            }
+        } else if same(b, oid.at, oid.end, "\x55\x1d\x0f") {                // key usage
+            let u = der_tag(b, v.at, v.end, 3) else return false
+            c.can_sign = (b[u.at + 1] else 0) & 4 != 0
+        } else if same(b, oid.at, oid.end, "\x55\x1d\x25") {                // extended key usage
+            let s = der_tag(b, v.at, v.end, 0x30) else return false
+            c.server_auth = false
+            var k = s.at
+            while k < s.end {
+                let o = der_tag(b, k, s.end, 6) else return false
+                if same(b, o.at, o.end, "\x2b\x06\x01\x05\x05\x07\x03\x01") or same(b, o.at, o.end, "\x55\x1d\x25\x00") { c.server_auth = true }
+                if o.end <= k { return false }
+                k = o.end
+            }
+        } else if critical and not same(b, oid.at, oid.end, "\x55\x1d\x20") {  // critical and unknown: refused
+            return false
+        }
+        if e.end <= e.at { return false }
+    }
+    return true
+}
+fn read_cert(b: []u8, start: 0..=65536, end: 0..=65536, mut c: Cert) -> bool {
+    c = zero
+    c.path_len = 255
+    c.server_auth = true
+    c.can_sign = true
+    let all = der_tag(b, start, end, 0x30) else return false
+    if all.end != end { return false }
+    let tbs = der_tag(b, all.at, all.end, 0x30) else return false
+    c.tbs = Der(tag: 0x30, at: all.at, end: tbs.end)
+    let alg = der_tag(b, tbs.end, all.end, 0x30) else return false
+    c.sig_kind = sig_oid(b, alg)
+    c.sig = der_tag(b, alg.end, all.end, 3) else return false
+    if c.sig.end != all.end or c.sig.end <= c.sig.at + 1 or (b[c.sig.at] else 1) != 0 { return false }
+    c.sig.at = clamp(c.sig.at + 1)
+    let ver = der_tag(b, tbs.at, tbs.end, 0xA0) else return false             // version 3 required
+    let vn = der_tag(b, ver.at, ver.end, 2) else return false
+    if (b[vn.at] else 0) != 2 { return false }
+    let serial = der_tag(b, ver.end, tbs.end, 2) else return false
+    let inner = der_tag(b, serial.end, tbs.end, 0x30) else return false
+    if sig_oid(b, inner) != c.sig_kind { return false }
+    c.issuer = der_tag(b, inner.end, tbs.end, 0x30) else return false
+    let val = der_tag(b, c.issuer.end, tbs.end, 0x30) else return false
+    let t0 = der(b, val.at, val.end) else return false
+    let t1 = der(b, t0.end, val.end) else return false
+    c.not_before = der_time(b, t0) else return false
+    c.not_after = der_time(b, t1) else return false
+    c.subject = der_tag(b, val.end, tbs.end, 0x30) else return false
+    c.issuer.at = inner.end                                                   // whole element, header included
+    c.subject.at = val.end
+    let spki = der_tag(b, c.subject.end, tbs.end, 0x30) else return false
+    if not read_key(b, spki, mut c.key) { return false }
+    if spki.end < tbs.end {
+        let x = der_tag(b, spki.end, tbs.end, 0xA3) else return false
+        let list = der_tag(b, x.at, x.end, 0x30) else return false
+        if not read_extensions(b, list, mut c) { return false }
+    }
+    return true
+}
+
+// Checks a signature with a public key.
+fn check_signature(k: PubKey, rsa_pad_pss: bool, h: Hash, msg: []u8, msg2: []u8, sig: []u8) -> bool {
+    var dig: [64]u8 = zero
+    digest(h, msg, msg2, mut dig)
+    let hl = hash_size(h)
+    match k.kind {
+        KeyKind.None => return false
+        KeyKind.Rsa => {
+            let e = fit(k.exponent, 3..=0xFFFFFFFF) else return false
+            if rsa_pad_pss { return rsa_pss(k.data[0..k.len], e, h, dig, sig) }
+            return rsa_pkcs1(k.data[0..k.len], e, h, dig, sig)
+        }
+        KeyKind.P256, KeyKind.P384 => {
+            if sig.len > 200 { return false }
+            let s = der_tag(sig, 0, clamp(sig.len), 0x30) else return false
+            let r = der_tag(sig, s.at, s.end, 2) else return false
+            let t = der_tag(sig, r.end, s.end, 2) else return false
+            if t.end != s.end or s.end != sig.len or r.at >= r.end or t.at >= t.end { return false }
+            if r.end > sig.len or t.end > sig.len { return false }
+            if sig[r.at] >= 128 or sig[t.at] >= 128 { return false }
+            if k.kind == KeyKind.P256 { return ecdsa256(k.data[0..32], k.data[32..64], dig[0..hl], sig[r.at..r.end], sig[t.at..t.end]) }
+            return ecdsa384(k.data[0..48], k.data[48..96], dig[0..hl], sig[r.at..r.end], sig[t.at..t.end])
+        }
+    }
+}
+fn signed_by(b: []u8, c: Cert, k: PubKey) -> bool {
+    if c.tbs.at > c.tbs.end or c.tbs.end > b.len or c.sig.at > c.sig.end or c.sig.end > b.len { return false }
+    let h = match c.sig_kind {
+        SigKind.None => return false
+        SigKind.RsaSha256, SigKind.EcSha256 => Hash.S256
+        SigKind.RsaSha384, SigKind.EcSha384 => Hash.S384
+        SigKind.RsaSha512 => Hash.S512
+    }
+    let ec = c.sig_kind == SigKind.EcSha256 or c.sig_kind == SigKind.EcSha384
+    if ec == (k.kind == KeyKind.Rsa) { return false }
+    return check_signature(k, false, h, b[c.tbs.at..c.tbs.end], "", b[c.sig.at..c.sig.end])
+}
+fn name_matches(pattern: []u8, host: []u8) -> bool {
+    var p = 0
+    var h = 0
+    if starts_with(pattern, "*.") {                    // wildcard: exactly the first level, never a bare domain
+        while h < host.len and host[h] != '.' { h += 1 }
+        if h == 0 { return false }
+        p = 1
+        var dots = 0
+        for c in pattern { if c == '.' { dots = clamp(dots + 1) } }
+        if dots < 2 { return false }
+    }
+    if pattern.len - p != host.len - h or pattern.len <= p { return false }
+    while p < pattern.len and h < host.len {
+        if pattern[p] == '*' or pattern[p] == 0 or lower(pattern[p]) != lower(host[h]) { return false }
+        p += 1
+        h += 1
+    }
+    return true
+}
+fn cert_for_host(b: []u8, c: Cert, host: []u8) -> bool {
+    if not c.has_san { return false }                  // the common name alone has long been insufficient
+    var at = c.san.at
+    while at < c.san.end {
+        let e = der(b, at, c.san.end) else return false
+        if e.tag == 0x82 and e.at <= e.end and e.end <= b.len { if name_matches(b[e.at..e.end], host) { return true } }
+        if e.end <= at { return false }
+        at = e.end
+    }
+    return false
+}
+
+enum Trust { Ok, Malformed, WrongHost, Expired, NotYetValid, BadUsage, BadSignature, UnknownAuthority }
+
+fn root_signs(b: []u8, c: Cert) -> bool {
+    if c.issuer.at > c.issuer.end or c.issuer.end > b.len { return false }
+    var id: [64]u8 = zero
+    digest(Hash.S256, b[c.issuer.at..c.issuer.end], "", mut id)
+    var at = 0
+    while at + 35 < ROOTS.len {
+        let kind = ROOTS[at + 32]
+        let len = ROOTS[at + 33] | ROOTS[at + 34] << 8
+        var hit = true
+        for i in 0..32 { if ROOTS[at + i] != id[i] { hit = false } }
+        if hit and len <= 512 {
+            var k: PubKey = zero
+            k.kind = if kind == 1 { KeyKind.Rsa } else if kind == 2 { KeyKind.P256 } else { KeyKind.P384 }
+            k.exponent = 65537
+            k.len = clamp(len)
+            for i in 0..min(len, 512) { k.data[i] = ROOTS[at + 35 + i] else 0 }
+            if signed_by(b, c, k) { return true }
+        }
+        at = clamp(at + 35 + len)
+    }
+    return false
+}
+
+const CHAIN = 8
+struct CertList { n: 0..=CHAIN, at: [CHAIN]0..=65536, end: [CHAIN]0..=65536 }
+
+// Checks the whole chain; on success, leaf holds the server's key.
+fn verify_chain(b: []u8, list: CertList, host: []u8, now: i64, mut leaf: Cert) -> Trust {
+    if list.n == 0 { return Trust.Malformed }
+    if not read_cert(b, list.at[0], list.end[0], mut leaf) { return Trust.Malformed }
+    if now > leaf.not_after { return Trust.Expired }
+    if now < leaf.not_before { return Trust.NotYetValid }
+    if not leaf.server_auth { return Trust.BadUsage }
+    if not cert_for_host(b, leaf, host) { return Trust.WrongHost }
+    var cur: Cert = leaf
+    var used: [CHAIN]bool = zero
+    used[0] = true
+    for depth in 0..CHAIN {
+        if root_signs(b, cur) { return Trust.Ok }
+        var found = false
+        for i in 1..CHAIN {
+            if i >= list.n or used[i] or found { continue }
+            var up: Cert = zero
+            if not read_cert(b, list.at[i], list.end[i], mut up) { continue }
+            if cur.issuer.at > cur.issuer.end or cur.issuer.end > b.len { return Trust.Malformed }
+            if not same(b, up.subject.at, up.subject.end, b[cur.issuer.at..cur.issuer.end]) { continue }
+            used[i] = true
+            if not up.is_ca or not up.can_sign or not up.server_auth or up.path_len < depth { return Trust.BadUsage }
+            if now > up.not_after or now < up.not_before { return Trust.Expired }
+            if not signed_by(b, cur, up.key) { return Trust.BadSignature }
+            cur = up
+            found = true
+        }
+        if not found { return Trust.UnknownAuthority }
+    }
+    return Trust.UnknownAuthority
+}

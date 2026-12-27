@@ -1,0 +1,402 @@
+// Twelve algorithms, identical in every compared language.
+struct Body { x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, m: f64 }
+
+const N = 400                      // side of the matrices
+const LIMIT = 5000000              // sieve
+const SORT = 1000000
+const G = 512                      // grid of the game of life
+const PIX = 1048576
+const PART = 100000
+const S = 500                      // spectral norm
+const K = 9                        // permutations
+const L = 3000                     // distance between two texts
+const H = 1048576                  // hash table
+
+var ma: [N][N]f64 = zero
+var mb: [N][N]f64 = zero
+var mc: [N][N]f64 = zero
+var sieve_t: [LIMIT]bool = zero
+var data: [SORT]u32 = zero
+var g1: [G][G]0..2 = zero
+var g2: [G][G]0..2 = zero
+var src_px: [PIX]u32 = zero
+var dst_px: [PIX]u32 = zero
+var part: [9][PART]f32 = zero
+var word1: [L]u8 = zero
+var word2: [L]u8 = zero
+var line_t: [L + 1]u32 = zero
+var keys_t: [H]u32 = zero
+var hits_t: [H]u32 = zero
+
+fn nbody(steps: u32) -> f64 {
+    var b: [5]Body = zero
+    for i in 0..5 {
+        let k = f64(i)
+        b[i] = Body(x: k * 1.7 - 2.0, y: 3.1 - k * 0.9, z: k * k * 0.13, vx: 0.1 * k, vy: 0.2 - 0.05 * k, vz: 0.01 * k, m: if i == 0 { 39.47 } else { 0.03 * k })
+    }
+    for _ in 0..steps {
+        for i in 0..5 {
+            for j in i + 1..5 {
+                let dx = b[i].x - b[j].x
+                let dy = b[i].y - b[j].y
+                let dz = b[i].z - b[j].z
+                let d2 = dx * dx + dy * dy + dz * dz + 0.01
+                let mag = 0.001 / (d2 * sqrt(d2))
+                let mi = b[i].m * mag
+                let mj = b[j].m * mag
+                b[i].vx = b[i].vx - dx * mj
+                b[i].vy = b[i].vy - dy * mj
+                b[i].vz = b[i].vz - dz * mj
+                b[j].vx = b[j].vx + dx * mi
+                b[j].vy = b[j].vy + dy * mi
+                b[j].vz = b[j].vz + dz * mi
+            }
+        }
+        for i in 0..5 {
+            b[i].x = b[i].x + 0.001 * b[i].vx
+            b[i].y = b[i].y + 0.001 * b[i].vy
+            b[i].z = b[i].z + 0.001 * b[i].vz
+        }
+    }
+    return b[0].x + b[1].y + b[2].z
+}
+
+fn mandel(size: 1..=2000) -> u64 {
+    var total: u64 = 0
+    for py in 0..size {
+        for px in 0..size {
+            let cx = f64(px) * 3.0 / f64(size) - 2.0
+            let cy = f64(py) * 2.0 / f64(size) - 1.0
+            var x = 0.0
+            var y = 0.0
+            var n: 0..=200 = 0
+            while n < 200 and x * x + y * y < 4.0 {
+                let t = x * x - y * y + cx
+                y = 2.0 * x * y + cy
+                x = t
+                n += 1
+            }
+            total = wrap(total + n)
+        }
+    }
+    return total
+}
+
+fn matmul(a: [N][N]f64, b: [N][N]f64, mut c: [N][N]f64) {
+    for i in 0..N {
+        for j in 0..N { c[i][j] = 0.0 }
+        for k in 0..N {
+            let v = a[i][k]
+            for j in 0..N { c[i][j] = c[i][j] + v * b[k][j] }
+        }
+    }
+}
+
+fn sieve(mut composite: []bool) -> u64 {
+    var count: u64 = 0
+    fill(mut composite, false)
+    for i in 2..composite.len {
+        if not composite[i] {
+            count = wrap(count + 1)
+            var j: nat = clamp(i * i)
+            while j < composite.len {
+                composite[j] = true
+                j += i
+            }
+        }
+    }
+    return count
+}
+
+fn sift(mut a: []u32, start: nat, end: nat) {
+    let n = min(end, a.len)
+    var root = start
+    while root < n {
+        let left = root * 2 + 1
+        if left >= n { return }
+        let child = if left + 1 < n and a[left] < a[left + 1] { left + 1 } else { left }
+        if a[root] >= a[child] { return }
+        swap(a[root], a[child])
+        root = child
+    }
+}
+
+fn heapsort(mut a: []u32) {
+    for s in reversed 0..a.len / 2 { sift(mut a, s, a.len) }
+    for e in reversed 1..a.len {
+        swap(a[0], a[e])
+        sift(mut a, 0, e)
+    }
+}
+
+fn life(src: [G][G]0..2, mut dst: [G][G]0..2) {
+    for y in 1..G - 1 {
+        for x in 1..G - 1 {
+            let n = src[y-1][x-1] + src[y-1][x] + src[y-1][x+1] + src[y][x-1] + src[y][x+1] + src[y+1][x-1] + src[y+1][x] + src[y+1][x+1]
+            dst[y][x] = if n == 3 or (n == 2 and src[y][x] == 1) { 1 } else { 0 }
+        }
+    }
+}
+
+fn blend(mut dst: []u32, src: []u32) {
+    let n = min(dst.len, src.len)
+    for i in 0..n {
+        let s = src[i]
+        let d = dst[i]
+        let a = s >> 24
+        let na = 255 - a
+        let rb = ((s & 0xFF00FF) * a + (d & 0xFF00FF) * na) >> 8 & 0xFF00FF
+        let g = ((s >> 8 & 255) * a + (d >> 8 & 255) * na) >> 8
+        dst[i] = 0xFF000000 | rb | g << 8
+    }
+}
+
+fn particles(mut px: []f32, mut py: []f32, mut pz: []f32, mut vx: []f32, mut vy: []f32, mut vz: []f32, ax: []f32, ay: []f32, az: []f32, dt: f32) {
+    let n = min(min(min(px.len, py.len), min(pz.len, vx.len)), min(min(vy.len, vz.len), min(ax.len, min(ay.len, az.len))))
+    for i in 0..n {
+        vx[i] = vx[i] + ax[i] * dt
+        vy[i] = vy[i] + ay[i] * dt
+        vz[i] = vz[i] + az[i] * dt
+        px[i] = px[i] + vx[i] * dt
+        py[i] = py[i] + vy[i] * dt
+        pz[i] = pz[i] + vz[i] * dt
+    }
+}
+
+fn cell(i: 0..S, j: 0..S) -> f64 { return 1.0 / f64((i + j) * (i + j + 1) / 2 + i + 1) }
+fn mul_a(v: [S]f64, mut o: [S]f64) {
+    for i in 0..S {
+        var s = 0.0
+        for j in 0..S { s += cell(i, j) * v[j] }
+        o[i] = s
+    }
+}
+fn mul_t(v: [S]f64, mut o: [S]f64) {
+    for i in 0..S {
+        var s = 0.0
+        for j in 0..S { s += cell(j, i) * v[j] }
+        o[i] = s
+    }
+}
+fn spectral() -> f64 {
+    var u: [S]f64 = [1.0 repeat S]
+    var v: [S]f64 = zero
+    var t: [S]f64 = zero
+    for _ in 0..10 {
+        mul_a(u, mut t)
+        mul_t(t, mut v)
+        mul_a(v, mut t)
+        mul_t(t, mut u)
+    }
+    var a = 0.0
+    var b = 0.0
+    for i in 0..S {
+        a += u[i] * v[i]
+        b += v[i] * v[i]
+    }
+    return sqrt(a / b)
+}
+
+fn fannkuch(n: 2..=K) -> i64 {
+    var p: [K]0..K = zero
+    var q: [K]0..K = zero
+    var count: [K]0..=K = zero
+    for i in 0..K { p[i] = i }
+    var r: 1..=K = n
+    var even = true
+    var sum: i64 = 0
+    var most: i64 = 0
+    while true {
+        while r > 1 {
+            count[r - 1] = r
+            r -= 1
+        }
+        if p[0] != 0 {
+            q = p
+            var flips: i64 = 0
+            while q[0] != 0 {
+                var i: 0..K = 0
+                var j = q[0]
+                while i < j {
+                    swap(q[i], q[j])
+                    i += 1
+                    j -= 1
+                }
+                flips = wrap(flips + 1)
+            }
+            most = max(most, flips)
+            sum = wrap(if even { sum + flips } else { sum - flips })
+        }
+        while true {
+            if r >= n { return wrap(sum * 100 + most) }
+            let first = p[0]
+            for i in 0..r { p[i] = p[i + 1] }
+            p[r] = first
+            count[r] = max(count[r] - 1, 0)
+            if count[r] > 0 { break }
+            r += 1
+        }
+        even = not even
+    }
+}
+
+fn distance(a: []u8, b: []u8, mut row: []u32) -> u32 {
+    if row.len <= b.len { return 0 }
+    for j in 0..=b.len { row[j] = clamp(j) }
+    for i in 0..a.len {
+        var diag = row[0]
+        var left: u32 = clamp(i + 1)
+        row[0] = left
+        for j in 0..b.len {
+            let up = row[j + 1]
+            left = clamp(min(min(up, left) + 1, diag + if a[i] == b[j] { 0 } else { 1 }))
+            row[j + 1] = left
+            diag = up
+        }
+    }
+    return row[b.len]
+}
+
+fn count_keys(mut keys: [H]u32, mut hits: [H]u32, n: nat) -> u64 {
+    fill(mut keys, 0)
+    fill(mut hits, 0)
+    var s: u32 = 7
+    for _ in 0..n {
+        s = wrap(s * 1664525 + 1013904223)
+        let k = (s >> 13) + 1
+        var h: 0..H = wrap(k * 2654435761, u32) >> 12
+        while keys[h] != 0 and keys[h] != k { h = (h + 1) % H }
+        keys[h] = k
+        hits[h] = wrap(hits[h] + 1)
+    }
+    var sum: u64 = 0
+    for i in 0..H { sum = wrap(sum + hits[i] * hits[i]) }
+    return sum
+}
+
+fn report(t0: nat, best: nat) -> nat { return min(best, max(clock_ns() - t0, 0)) }
+
+fn main() {
+    let big: nat = 0x7FFFFFFFFFFFFFFF
+    var best = big
+    var r = 0.0
+    var c: u64 = 0
+    for _ in 0..5 {
+        let t = clock_ns()
+        r = float_from_bits(black_box(float_bits(nbody(clamp(black_box(1000000))))))
+        best = report(t, best)
+    }
+    print("nbody {best} {r}")
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        c = black_box(mandel(clamp(black_box(600))))
+        best = report(t, best)
+    }
+    print("mandelbrot {best} {c}")
+    for i in 0..N { for j in 0..N {
+        ma[i][j] = f64(i + j) * 0.5
+        mb[i][j] = f64(i) - f64(j)
+    } }
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        matmul(ma, mb, mut mc)
+        best = report(t, best)
+    }
+    print("matrices {best} {mc[17][33]}")
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        c = sieve(mut sieve_t)
+        best = report(t, best)
+    }
+    print("sieve {best} {c}")
+    best = big
+    for _ in 0..5 {
+        var s: u32 = 12345
+        for i in 0..SORT {
+            s = wrap(s * 1664525 + 1013904223)
+            data[i] = s
+        }
+        let t = clock_ns()
+        heapsort(mut data)
+        best = report(t, best)
+    }
+    print("sort {best} {data[SORT / 2]}")
+    best = big
+    for _ in 0..5 {
+        var s: u32 = 99
+        for y in 0..G { for x in 0..G {
+            s = wrap(s * 1664525 + 1013904223)
+            g1[y][x] = s >> 16 & 1
+        } }
+        let t = clock_ns()
+        for _ in 0..100 {
+            life(g1, mut g2)
+            life(g2, mut g1)
+        }
+        best = report(t, best)
+    }
+    c = 0
+    for row in g1 { for v in row { c = wrap(c + v) } }
+    print("life {best} {c}")
+    for i in 0..PIX {
+        src_px[i] = wrap(i * 2654435761)
+        dst_px[i] = wrap(i * 40503)
+    }
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        for _ in 0..20 { blend(mut dst_px, src_px) }
+        best = report(t, best)
+    }
+    c = 0
+    for v in dst_px { c = wrap(c * 31 + v) }
+    print("pixels {best} {c}")
+    for k in 6..9 { for i in 0..PART { part[k][i] = f32(i % 7) * 0.1 } }
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        for _ in 0..200 {
+            particles(mut part[0], mut part[1], mut part[2], mut part[3], mut part[4], mut part[5], part[6], part[7], part[8], 0.001)
+        }
+        best = report(t, best)
+    }
+    print("particles {best} {part[0][12345]}")
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        r = float_from_bits(black_box(float_bits(spectral())))
+        best = report(t, best)
+    }
+    print("spectrum {best} {r}")
+    best = big
+    var f: i64 = 0
+    for _ in 0..5 {
+        let t = clock_ns()
+        f = fannkuch(clamp(black_box(9)))
+        best = report(t, best)
+    }
+    print("permutations {best} {f}")
+    var s: u32 = 5
+    for i in 0..L {
+        s = wrap(s * 1664525 + 1013904223)
+        word1[i] = wrap(s >> 16 & 3)
+        word2[i] = wrap(s >> 20 & 3)
+    }
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        c = distance(word1, word2, mut line_t)
+        best = report(t, best)
+    }
+    print("distance {best} {c}")
+    best = big
+    for _ in 0..5 {
+        let t = clock_ns()
+        c = count_keys(mut keys_t, mut hits_t, 2000000)
+        best = report(t, best)
+    }
+    print("hashmap {best} {c}")
+}

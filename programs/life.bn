@@ -1,0 +1,36 @@
+// The game of life. Click to sow, space to shuffle everything.
+const W = 80
+const H = 60
+var now_: [H][W]bool = zero
+var next: [H][W]bool = zero
+
+fn shuffle() {
+    for y in 0..H { for x in 0..W { now_[y][x] = random(4) == 0 } }
+}
+fn neighbours(x: 0..W, y: 0..H) -> 0..=8 {
+    var n: 0..=8 = 0
+    for dy in 0..3 { for dx in 0..3 {
+        if dx != 1 or dy != 1 {
+            // the right edge joins the left edge: the modulo is proven inside the grid
+            if now_[(y + dy + H - 1) % H][(x + dx + W - 1) % W] { n = clamp(n + 1) }
+        }
+    } }
+    return n
+}
+fn main() {
+    shuffle()
+    var age = 0
+    while true {
+        clear_screen(0x10212A)
+        for y in 0..H { for x in 0..W {
+            let n = neighbours(x, y)
+            next[y][x] = n == 3 or n == 2 and now_[y][x]
+            if now_[y][x] { draw_rect(x * 5, y * 5, 4, 4, if next[y][x] { 0xF2A33A } else { 0x8A5A3B }) }
+        } }
+        now_ = next
+        if mouse_down() { now_[mouse_y() / 5][mouse_x() / 5] = true }
+        if key_down(Button.Space) { shuffle() }
+        age = clamp(age + 1)
+        next_frame()
+    }
+}

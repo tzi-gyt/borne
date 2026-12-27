@@ -1,0 +1,18 @@
+// Binary search: no index can leave the array,
+// and that is proven at compile time, without a hidden check.
+fn search(s: []u32, x: u32) -> ?nat {
+    var lo = 0
+    var hi = s.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s[mid] == x { return mid }
+        if s[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    return none
+}
+
+fn main() {
+    let primes: [8]u32 = [2, 3, 5, 7, 11, 13, 17, 19]
+    let i = search(primes, 13) else 99
+    print("13 is at index {i}")
+}

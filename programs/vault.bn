@@ -1,0 +1,13 @@
+// Vault: files whose name starts with `vault`
+// can no longer be modified or deleted.
+import "extension.bn"
+
+var saved: u64 = 0
+
+fn on_file(a: FileAction) -> Verdict {
+    if a.name.len < 5 or a.name.buf[0..5] != "vault" { return Verdict.Allow }
+    saved = clamp(saved + 1)
+    show(0, "protected files", saved)
+    tell(a.name)
+    return Verdict.Block
+}

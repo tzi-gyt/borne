@@ -1,0 +1,403 @@
+// Borne in Borne: dependencies. What does each result depend on?
+// A dependency travels through values (x = a + b) and through branches (if a { x = 1 }). All are followed, across calls,
+// ignoring the order of statements: the answer may count a dependency too many, never forget one.
+// Not tracked: execution time, and whether a program terminates.
+struct Dep { p: u32, g: u128, out: bool }  // parameters, global variables, and the outside world (keyboard, clock, randomness...)
+const CALLER: u32 = 0x80000000             // fictitious parameter: the path that led to the call
+struct Reach_ { ret: Dep, muts: [16]Dep, wall: Dep, reads: u128, args: [16]Dep, path: Dep }
+var flows: [FUNS]Reach_ = zero
+var globs_from: [GLOBS]Dep = zero          // what each global may receive, over all calls
+var name_dep: [SYMS + 1]Dep = zero         // in the current function, by name
+var name_age: [SYMS + 1]u32 = zero
+var flow_root: [FUNS]u128 = zero           // functions started by an event: being called is already information
+var flow_age: u32 = 0
+var flow_fun: 0..FUNS = 0
+var flow_moved: bool = false               // one more round is needed in this function
+var flow_far: bool = false                 // or in the whole program
+var left_: Dep = zero                       // paths on which the function, or the loop, may have stopped early
+var gone_last: Dep = zero                  // the same, from the previous round: in a loop they also count for what comes before
+var in_loops: u32 = 0
+var flow_lost: bool = false                // analysis given up: everything depends on everything
+
+fn join(a: Dep, b: Dep) -> Dep { return Dep(p: a.p | b.p, g: a.g | b.g, out: a.out or b.out) }
+fn covers(a: Dep, b: Dep) -> bool { return a.p & b.p == b.p and a.g & b.g == b.g and (a.out or not b.out) }
+fn grow(mut a: Dep, b: Dep) {
+    if covers(a, b) { return }
+    a = join(a, b)
+    flow_moved = true
+}
+fn publish(mut a: Dep, b: Dep) {           // what other functions see: they will be read again
+    if covers(a, b) { return }
+    a = join(a, b)
+    flow_far = true
+}
+fn anything() -> Dep {
+    flow_lost = true
+    return Dep(p: 0xFFFFFFFF, g: 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF, out: true)
+}
+fn bit_of(g: u32) -> u128 { return if g < GLOBS { wrap(1 << g, u128) } else { 0 } }
+fn glob_of(s: Sym) -> u128 { return if gsym[s].k == G.Var { bit_of(gsym[s].i) } else { 0 } }
+fn name_ready(s: Sym) {
+    if name_age[s] == flow_age { return }
+    name_age[s] = flow_age
+    name_dep[s] = Dep(p: 0, g: glob_of(s), out: false)
+}
+fn path_here(pc: Dep) -> Dep {
+    let d = join(pc, left_)
+    return if in_loops > 0 { join(d, gone_last) } else { d }
+}
+// Turns a dependency of the current function into one on globals only.
+fn deep_dep(d: Dep) -> Dep {
+    var r = Dep(p: 0, g: d.g, out: d.out)
+    for i in 0..16 { if d.p >> i & 1 == 1 { r = join(r, flows[flow_fun].args[i]) } }
+    if d.p & CALLER != 0 { r = join(r, flows[flow_fun].path) }
+    return r
+}
+fn write_name(s: Sym, d: Dep) {
+    if s == 0 { return }
+    name_ready(s)
+    grow(mut name_dep[s], d)
+    let bit = glob_of(s)
+    if bit == 0 { return }
+    publish(mut flows[flow_fun].wall, d)
+    publish(mut globs_from[clamp(gsym[s].i, 0..GLOBS)], deep_dep(d))
+}
+fn read_name(s: Sym) -> Dep {
+    if s == 0 { return zero }
+    name_ready(s)
+    flows[flow_fun].reads = flows[flow_fun].reads | glob_of(s)
+    return name_dep[s]
+}
+fn flow_index(n: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {     // the indexes of a modified place
+    if deep == 0 { return anything() }
+    return match nds[n].k {
+        K.Field => flow_index(nds[n].a, pc, deep - 1)
+        K.Index, K.Slice => join(flow_index(nds[n].a, pc, deep - 1), join(flow_expr(nds[n].b, pc, deep - 1), if nds[n].k == K.Slice { flow_expr(nds[n].c, pc, deep - 1) } else { zero }))
+        else => zero
+    }
+}
+// What the called function says of itself, seen from here: its parameters are our arguments, and a global holds what was put in it.
+fn subst(d: Dep, given_: [16]Dep, pc: Dep) -> Dep {
+    var r = Dep(p: 0, g: d.g, out: d.out)
+    for q in 0..glob_n { if d.g >> q & 1 == 1 and glob_nodes[q] != 0 {
+        name_ready(nds[glob_nodes[q]].s)
+        r = join(r, name_dep[nds[glob_nodes[q]].s])
+    } }
+    for i in 0..16 { if d.p >> i & 1 == 1 { r = join(r, given_[i]) } }
+    return if d.p & CALLER != 0 { join(r, pc) } else { r }
+}
+fn flow_call(n: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {
+    if deep == 0 { return anything() }
+    let fnode = nds[n].a
+    let s: Sym = if nds[fnode].k == K.Name { nds[fnode].s } else { 0 }
+    var f: 0..=FUNS = FUNS
+    if gsym[s].k == G.Fn and gsym[s].i < FUNS { f = clamp(gsym[s].i) }
+    var given_: [16]Dep = zero
+    var all_: Dep = zero
+    var a = nds[n].b
+    var i: 0..=16 = 0
+    while a != 0 {
+        let d = flow_expr(nds[a].a, pc, deep - 1)
+        all_ = join(all_, d)
+        var at_ = min(i, 15)
+        if f < FUNS and nds[a].s != 0 {    // named argument
+            var q = nds[funs[f].node].a
+            var k: 0..=16 = 0
+            while q != 0 {
+                if nds[q].s == nds[a].s { at_ = min(k, 15) }
+                k = clamp(k + 1)
+                q = nds[q].next
+            }
+        }
+        given_[at_] = join(given_[at_], d)
+        i = clamp(i + 1)
+        a = nds[a].next
+    }
+    let here_ = path_here(pc)
+    if f == FUNS or funs[min(f, FUNS - 1)].native != 0 {       // language operation, constructor, or machine function
+        if f < FUNS { all_.out = true }
+        a = nds[n].b
+        while a != 0 {
+            if nds[a].flag or s == S_SWAP { write_name(root_var(nds[a].a), join(all_, here_)) }
+            a = nds[a].next
+        }
+        return all_
+    }
+    let g: 0..FUNS = clamp(f)
+    for k in 0..16 { publish(mut flows[g].args[k], deep_dep(given_[k])) }
+    publish(mut flows[g].path, deep_dep(here_))
+    // its mut parameters, in declaration order
+    a = nds[n].b
+    i = 0
+    while a != 0 {
+        if nds[a].flag {
+            var at_ = min(i, 15)
+            var q = nds[funs[g].node].a
+            var k: 0..=16 = 0
+            while q != 0 {
+                if nds[a].s != 0 and nds[q].s == nds[a].s { at_ = min(k, 15) }
+                k = clamp(k + 1)
+                q = nds[q].next
+            }
+            write_name(root_var(nds[a].a), join(subst(flows[g].muts[at_], given_, here_), here_))
+        }
+        i = clamp(i + 1)
+        a = nds[a].next
+    }
+    if funs[g].writes != 0 {               // globals it modifies: seen from here, its largest dependency stands for all of them
+        let w_ = join(subst(flows[g].wall, given_, here_), here_)
+        for q in 0..glob_n { if funs[g].writes >> q & 1 == 1 and glob_nodes[q] != 0 {
+            let m = nds[glob_nodes[q]].s
+            name_ready(m)
+            grow(mut name_dep[m], w_)
+        } }
+        publish(mut flows[flow_fun].wall, w_)
+    }
+    return subst(flows[g].ret, given_, here_)
+}
+fn flow_if(n: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {
+    if deep == 0 { return anything() }
+    let c = flow_expr(nds[n].a, pc, deep - 1)
+    if nds[n].s != 0 { write_name(nds[n].s, join(c, path_here(pc))) }
+    let inner = join(pc, c)
+    return join(c, join(flow_block(nds[n].b, inner, deep - 1), flow_block(nds[n].c, inner, deep - 1)))
+}
+fn flow_match(n: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {
+    if deep == 0 { return anything() }
+    let c = flow_expr(nds[n].a, pc, deep - 1)
+    var r = c
+    let inner = join(pc, c)
+    var m = nds[n].b
+    while m != 0 {
+        var q = nds[m].a
+        while q != 0 {
+            if nds[q].k == K.PVar {
+                var b = nds[q].a
+                while b != 0 {
+                    write_name(nds[b].s, join(c, path_here(pc)))
+                    b = nds[b].next
+                }
+            }
+            q = nds[q].next
+        }
+        r = join(r, flow_block(nds[m].b, inner, deep - 1))
+        m = nds[m].next
+    }
+    return r
+}
+fn flow_expr(n: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {
+    if n == 0 { return zero }
+    if deep == 0 { return anything() }
+    let q = nds[n]
+    return match q.k {
+        K.Name => read_name(q.s)
+        K.Field, K.Neg, K.Not, K.Inv, K.Repeat, K.Arg => flow_expr(q.a, pc, deep - 1)
+        K.Bin, K.Cmp, K.Index => join(flow_expr(q.a, pc, deep - 1), flow_expr(q.b, pc, deep - 1))
+        K.Slice => join(flow_expr(q.a, pc, deep - 1), join(flow_expr(q.b, pc, deep - 1), flow_expr(q.c, pc, deep - 1)))
+        K.And, K.Or => {
+            let d = flow_expr(q.a, pc, deep - 1)
+            join(d, flow_expr(q.b, join(pc, d), deep - 1))
+        }
+        K.Else => {
+            let d = flow_expr(q.a, pc, deep - 1)
+            join(d, flow_block(q.b, join(pc, d), deep - 1))
+        }
+        K.Interp, K.Array => {
+            var d: Dep = zero
+            var x = q.a
+            while x != 0 {
+                d = join(d, flow_expr(x, pc, deep - 1))
+                x = nds[x].next
+            }
+            d
+        }
+        K.Call => flow_call(n, pc, deep - 1)
+        K.If => flow_if(n, pc, deep - 1)
+        K.Match => flow_match(n, pc, deep - 1)
+        K.Block => flow_block(n, pc, deep - 1)
+        else => zero
+    }
+}
+fn flow_block(b: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {     // returns the dependency of its last value
+    if deep == 0 { return anything() }
+    var last_: Dep = zero
+    var n = nds[b].a
+    while n != 0 {
+        last_ = flow_stmt(n, pc, deep - 1)
+        n = nds[n].next
+    }
+    return last_
+}
+fn flow_stmt(n: Nid, pc: Dep, deep: Deep) -> Dep decreases deep {
+    if deep == 0 { return anything() }
+    let q = nds[n]
+    match q.k {
+        K.Let => {
+            let d = flow_expr(q.b, pc, deep - 1)
+            write_name(q.s, join(d, path_here(pc)))
+        }
+        K.Assign => {
+            let r = root_var(q.a)
+            var d = join(flow_expr(q.b, pc, deep - 1), flow_index(q.a, pc, deep - 1))
+            if q.op != T.Eof { d = join(d, read_name(r)) }
+            write_name(r, join(d, path_here(pc)))
+        }
+        K.Return => {
+            let d = flow_expr(q.a, pc, deep - 1)
+            publish(mut flows[flow_fun].ret, join(d, path_here(pc)))
+            left_ = join(left_, pc)
+        }
+        K.Break, K.Continue => left_ = join(left_, pc)
+        K.While => {
+            let d = flow_expr(q.a, pc, deep - 1)
+            in_loops = clamp(in_loops + 1)
+            _ = flow_block(q.b, join(pc, d), deep - 1)
+            in_loops = clamp(max(in_loops, 1) - 1)
+        }
+        K.For => {
+            let d = join(flow_expr(q.a, pc, deep - 1), join(flow_expr(q.b, pc, deep - 1), flow_expr(q.c, pc, deep - 1)))
+            write_name(q.s, join(d, path_here(pc)))
+            write_name(clamp(q.v), join(d, path_here(pc)))
+            in_loops = clamp(in_loops + 1)
+            _ = flow_block(q.d, join(pc, d), deep - 1)
+            in_loops = clamp(max(in_loops, 1) - 1)
+        }
+        K.Do => return flow_expr(q.a, pc, deep - 1)
+        K.If => return flow_if(n, pc, deep - 1)
+        K.Match => return flow_match(n, pc, deep - 1)
+        K.Block => return flow_block(n, pc, deep - 1)
+        else => { }
+    }
+    return zero
+}
+fn flow_function(f: 0..FUNS) {
+    let decl = funs[f].node
+    flow_fun = f
+    flow_age = wrap(flow_age + 1)
+    gone_last = zero
+    for _ in 0..200 {                      // until nothing moves in this function
+        flow_moved = false
+        left_ = zero
+        in_loops = 0
+        var p = nds[decl].a
+        var i: 0..=16 = 0
+        while p != 0 {
+            write_name(nds[p].s, Dep(p: wrap(1 << min(i, 15), u32), g: 0, out: false))
+            i = clamp(i + 1)
+            p = nds[p].next
+        }
+        _ = flow_block(nds[decl].c, Dep(p: CALLER, g: 0, out: false), DEEP)
+        grow(mut gone_last, left_)
+        p = nds[decl].a
+        i = 0
+        while p != 0 {
+            if nds[p].flag { publish(mut flows[f].muts[min(i, 15)], name_dep[nds[p].s]) }
+            i = clamp(i + 1)
+            p = nds[p].next
+        }
+        if not flow_moved { return }
+    }
+    _ = anything()
+}
+// Tracks the dependencies of the whole compiled program. False if the analysis had to give up.
+fn follow_flows() -> bool {
+    flow_lost = false
+    for f in 0..FUNS {
+        flows[f] = zero
+        flows[f].path.g = flow_root[f]
+    }
+    for g in 0..GLOBS { globs_from[g] = zero }
+    for _ in 0..100 {
+        flow_far = false
+        for f in 0..fun_n { if funs[f].native == 0 { flow_function(clamp(f)) } }
+        if flow_lost { return false }
+        if not flow_far { return true }
+    }
+    flow_lost = true
+    return false
+}
+
+// ---------------------------------------------------------------- `from`: the result depends only on what is named
+fn from_error(n: Nid, head: str, s: Sym, help: str) {
+    failed = false
+    var m: Text = zero
+    text_str(mut m, "`")
+    sym_text(mut m, nds[n].s)
+    text_str(mut m, head)
+    if s != 0 {
+        sym_text(mut m, s)
+        text_str(mut m, "`")
+    }
+    node_error(420, n, m, help)
+}
+fn check_froms() {
+    let good = follow_flows()
+    for k in 0..from_n {
+        let n = froms_[k].node
+        let f = fun_at(n)
+        if f >= FUNS { continue }
+        var may_: Dep = zero
+        var x = froms_[k].e
+        var known_ = true
+        while x != 0 {
+            var p = nds[n].a
+            var i: 0..=16 = 0
+            var hit = false
+            while p != 0 {
+                if nds[p].s == nds[x].s {
+                    may_.p = may_.p | wrap(1 << min(i, 15), u32)
+                    hit = true
+                }
+                i = clamp(i + 1)
+                p = nds[p].next
+            }
+            if not hit and glob_of(nds[x].s) != 0 {
+                may_.g = may_.g | glob_of(nds[x].s)
+                hit = true
+            }
+            if not hit {
+                from_error(n, "`: from does not know `", nds[x].s, "name a parameter of the function or a global variable")
+                known_ = false
+            }
+            x = nds[x].next
+        }
+        if not known_ { continue }
+        if not good {
+            from_error(n, "`: dependencies cannot be established", 0, "split the function")
+            continue
+        }
+        var d = flows[f].ret
+        var p = nds[n].a
+        var i: 0..=16 = 0
+        while p != 0 {                     // a mut parameter is a result too; it may keep part of itself
+            if nds[p].flag {
+                var m = flows[f].muts[min(i, 15)]
+                m.p = m.p & ~wrap(1 << min(i, 15), u32)
+                d = join(d, m)
+            }
+            i = clamp(i + 1)
+            p = nds[p].next
+        }
+        p = nds[n].a
+        i = 0
+        var told = false
+        while p != 0 and not told {
+            if (d.p & ~may_.p) >> min(i, 15) & 1 == 1 {
+                from_error(n, "`: the result also depends on `", nds[p].s, "add it after from, or stop using it, even in a condition")
+                told = true
+            }
+            i = clamp(i + 1)
+            p = nds[p].next
+        }
+        for g in 0..glob_n { if not told and d.g >> g & 1 == 1 and may_.g >> g & 1 == 0 and glob_nodes[g] != 0 {
+            from_error(n, "`: the result also depends on `", nds[glob_nodes[g]].s, "add it after from, or stop using it, even in a condition")
+            told = true
+        } }
+        if d.out and not told { from_error(n, "`: the result depends on the outside world (keyboard, clock, randomness)", 0, "receive this value as a parameter") }
+    }
+    failed = false
+}
+fn fun_at(n: Nid) -> 0..=FUNS {
+    for f in 0..fun_n { if funs[f].node == n { return clamp(f) } }
+    return FUNS
+}

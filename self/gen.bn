@@ -1,0 +1,3949 @@
+// Borne in Borne: checking, proofs, and code generation for the studio machine (vm.bn).
+const CODE = 40000
+const LABS = 16000
+enum B {
+    Nop, Line, Push, PushN, Lea, LdF, LdFs, StF, Ld, Lds, St, Ld2, St2, AddK, Copy, Clear, Idx, IdxV, Cut2,
+    Add, Sub, Mul, MulW, Div, Mod, Shl, Shr, And, Or, Xor, Neg, Inv, Not, WrapU, WrapS, Clamp, Fit, Check, Min, Max, Abs,
+    FAdd, FSub, FMul, FDiv, FNeg, FAbs, FSqrt, FMin, FMax, Float, Int, F32,
+    Eq, Ne, Lt, Le, Gt, Ge, FEq, FNe, FLt, FLe, FGt, FGe, StrEq,
+    NEq, NNe, NLt, NLe, NGt, NGe,
+    Jmp, Jz, Jnz, Unwrap, Dup, Pop, Mark, Cut, Call, Ret, Native, Out, OutEnum, Swap, PopCount, Clz, Ctz, Rotl, Trap, Fill, Bump, LdIdx, RetAgg
+}
+struct Ins { op: B, c: u16, a: u32, b: i64 }
+var code: [CODE]Ins = zero
+var code_n: 0..=CODE = 0
+var labs: [LABS]0..=CODE = zero
+var lab_n: 1..=LABS = 1
+var last_lab: 0..=CODE = 0                 // position of the last label placed
+var frame_n: Cells = 0                     // cells already taken in the frame
+var uid: u32 = 1
+var ret_t: Tid = 0
+var full: bool = false
+var paranoid: bool = false                 // rechecks every proof at run time (tests)
+
+// What the compiler knows of a computed value (the value itself is on the machine stack)
+struct Rel { k: Tm, d: i64 }
+struct Val { t: Tid, lo: i128, hi: i128, u: [3]Rel, l: [3]Rel, ep: u32, cst: bool }
+enum Where { Frame, Abs, Stack, Pair }
+struct Plc { t: Tid, w: Where, off: Cells, own: u32, path: [3]u32, depth: 0..=3, known: bool, changes: bool, s: Sym, len: Val, ok: bool }
+struct Loop { brk: u32, nxt: u32, bz: Zi, cz: Zi, mark: Cells }
+var loops: [40]Loop = zero
+var loop_n: 0..=40 = 0
+// current `else`: where to go if the operation fails
+var risk: bool = false
+var risk_lab: u32 = 0
+var risk_z: Zi = 0
+var risks: u32 = 0
+
+fn no_rel() -> [3]Rel { return [Rel(k: TERMS, d: 0) repeat 3] }
+fn val(t: Tid) -> Val { return Val(t: t, lo: 0, hi: 0, u: no_rel(), l: no_rel(), ep: epoch, cst: false) }
+fn int_val(lo: i128, hi: i128) -> Val { return Val(t: Y_INT, lo: lo, hi: hi, u: no_rel(), l: no_rel(), ep: epoch, cst: false) }
+// ---------------------------------------------------------------- proven durations
+// One step = a call, a loop turn or a compared byte. `work` counts machine instructions, copies included.
+// Each count is multiplied by the maximum turns of the loops around it; all branches add up.
+const NOEND: u64 = 0x4000000000000000
+struct Cost_ { steps: u64, work: u64, from: 0..=EDGES, to: 0..=EDGES, cause: At, why: 0..=4, seen: 0..=2, cells: u64, calls: 0..=INSTS }
+struct Edge_ { to: 0..=INSTS, times: u64 }
+const EDGES = 6000
+var costs: [INSTS + 1]Cost_ = zero
+var edges_: [EDGES]Edge_ = zero
+var edge_n: 0..=EDGES = 0
+var times_: u64 = 1
+fn sat_add(a: u64, b: u64) -> u64 { return if a >= NOEND or b >= NOEND { NOEND } else { min(a + b, NOEND) } }
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 or b == 0 { return 0 }
+    return if a >= NOEND or b >= NOEND { NOEND } else { min(a * b, NOEND) }
+}
+fn count_steps(k: u64, at_: At, why: 0..=4) {
+    if quiet > 0 { return }
+    let s = sat_add(costs[cur_inst].steps, sat_mul(k, times_))
+    costs[cur_inst].steps = s
+    costs[cur_inst].work = sat_add(costs[cur_inst].work, sat_mul(k, times_))
+    if s >= NOEND and costs[cur_inst].why == 0 {
+        costs[cur_inst].why = why
+        costs[cur_inst].cause = at_
+    }
+}
+fn note_call(q: 0..=INSTS) {
+    if quiet > 0 { return }
+    if edge_n >= EDGES {
+        full = true
+        return
+    }
+    edges_[edge_n] = Edge_(to: q, times: times_)
+    edge_n += 1
+    costs[cur_inst].to = edge_n
+}
+// Total of function i, calls included. seen: 1 = in progress (recursion), 2 = known.
+fn total_cost(i: 0..=INSTS, deep: Deep) decreases deep {
+    if costs[i].seen == 2 { return }
+    if costs[i].seen == 1 or deep == 0 {
+        costs[i].steps = NOEND
+        costs[i].work = NOEND
+        if costs[i].why == 0 { costs[i].why = 2 }
+        return
+    }
+    costs[i].seen = 1
+    var cells: u64 = 0
+    var calls: 0..=INSTS = 0
+    for k in costs[i].from..costs[i].to {
+        if k >= EDGES { break }
+        let q = edges_[k]
+        total_cost(q.to, deep - 1)
+        let c = costs[q.to]
+        costs[i].steps = sat_add(costs[i].steps, sat_mul(c.steps, q.times))
+        costs[i].work = sat_add(costs[i].work, sat_mul(c.work, q.times))
+        if costs[i].steps >= NOEND and costs[i].why == 0 {
+            costs[i].why = c.why
+            costs[i].cause = c.cause
+        }
+        cells = max(cells, c.cells)
+        calls = max(calls, c.calls)
+    }
+    costs[i].cells = sat_add(cells, if i < INSTS { insts[i].frame } else { 0 })
+    costs[i].calls = clamp(calls + 1)
+    costs[i].seen = 2
+}
+fn why_long(mut t: Text, i: 0..=INSTS) {
+    text_str(mut t, match costs[i].why {
+        1 => "while loop"
+        2 => "recursion"
+        3 => "display"
+        4 => "text comparison without a limit"
+        else => "loop without a useful limit"
+    })
+    if costs[i].cause > 0 { format(mut t, ", line {line_in(costs[i].cause)}") }
+}
+fn check_limits() {
+    for k in 0..limit_n {
+        let q = limits_[k]
+        failed = false
+        let most = const_int(q.e, DEEP) else continue
+        for i in 0..inst_n {
+            if funs[insts[i].f].node != q.node { continue }
+            total_cost(clamp(i), DEEP)
+            let s = costs[i].steps
+            if s <= most { continue }
+            var m: Text = zero
+            var h: Text = zero
+            text_str(mut m, "`")
+            sym_text(mut m, nds[q.node].s)
+            if s >= NOEND {
+                text_str(mut m, "`: no proven time limit")
+                why_long(mut h, clamp(i))
+            } else {
+                format(mut m, "` can take {s} steps, limit ")
+                big_text(mut m, most)
+                text_str(mut h, "a step = a call, a loop turn or a compared byte")
+            }
+            failed = false
+            node_error(410, q.node, m, h.buf[0..h.len])
+        }
+    }
+}
+fn weight(op: B, a: u32, b: i64) -> u64 {
+    return match op {
+        B.Copy, B.Clear, B.RetAgg => 2 + a
+        B.Fill => 2 + clamp(b, 0..=CELLS_MAX)
+        else => 1
+    }
+}
+const CELLS_MAX = 1000000
+fn emit(op: B, a: u32, b: i64, c: u32) {
+    if quiet > 0 { return }
+    costs[cur_inst].work = sat_add(costs[cur_inst].work, sat_mul(weight(op, a, b), times_))
+    if code_n >= CODE {
+        full = true
+        return
+    }
+    code[code_n] = Ins(op: op, c: clamp(c), a: a, b: b)
+    code_n += 1
+}
+// Proven widths, for machine code: 1 = fits i64, 2 = fits u64, 4 = below 2^32, 8 = float, 16 = not negative
+fn width(v: Val) -> 0..32 {
+    var f: 0..32 = 0
+    if v.lo >= -0x8000000000000000 and v.hi <= 0x7FFFFFFFFFFFFFFF { f = f | 1 }
+    if v.lo >= 0 {
+        f = f | 16
+        if v.hi <= 0xFFFFFFFFFFFFFFFF { f = f | 2 }
+        if v.hi <= 0xFFFFFFFF { f = f | 4 }
+    }
+    return f
+}
+fn type_width(t: Tid) -> 0..32 {
+    if is_float(t) { return 8 | 2 | 16 }
+    if is_int(t) { return width(int_val(tys[t].lo, tys[t].hi)) }
+    return 1 | 2 | 4 | 16
+}
+fn mark_op(f: 0..32) { if quiet == 0 and code_n > 0 { code[code_n - 1].b = f } }   // records the width on the last instruction
+fn mark_all(a: Val, b: Val, r: Val) { mark_op(width(a) & width(b) & (width(r) | 4) & 7 | width(r) & 16) }
+// Frame cells read and written only by number: they can live in a register
+struct Wide_ { inst: 0..=INSTS, off: Cells, n: Cells }
+const WIDES = 6000
+var wides: [WIDES]Wide_ = zero             // the opposite: arrays, structures, texts
+var wide_n: 0..=WIDES = 0
+var wides_lost: bool = false
+fn new_lab() -> u32 {
+    if quiet > 0 { return 0 }
+    if lab_n >= LABS {
+        full = true
+        return 0
+    }
+    labs[lab_n] = 0
+    lab_n += 1
+    return lab_n - 1
+}
+fn place_lab(l: u32) {
+    if quiet > 0 or l >= LABS { return }
+    if code_n > 0 and last_lab != code_n { if code[code_n - 1].op == B.Jmp and code[code_n - 1].c == l { code_n -= 1 } }
+    labs[l] = code_n
+    last_lab = code_n
+}
+fn jump(l: u32) { emit(B.Jmp, 0, 0, l) }
+fn jump_false(l: u32) {                    // merges comparison and jump
+    if quiet > 0 { return }
+    if code_n > 0 and last_lab != code_n {
+        let q = code[code_n - 1].op
+        let f: B = match q {
+            B.Eq => B.NEq
+            B.Ne => B.NNe
+            B.Lt => B.NLt
+            B.Le => B.NLe
+            B.Gt => B.NGt
+            B.Ge => B.NGe
+            else => B.Nop
+        }
+        if f != B.Nop {
+            code[code_n - 1].op = f
+            code[code_n - 1].c = clamp(l)
+            return
+        }
+    }
+    emit(B.Jz, 0, 0, l)
+}
+fn push_int(v: i128) {
+    if -0x8000000000000000 <= v <= 0x7FFFFFFFFFFFFFFF { emit(B.Push, 0, clamp(v), 0) } else { emit(B.PushN, add_num(v), 0, 0) }
+}
+fn const_val(v: i128) -> Val {
+    push_int(v)
+    var r = int_val(v, v)
+    r.cst = true
+    return r
+}
+fn new_cells(n: Cells) -> Cells {
+    let at_ = frame_n
+    frame_n = clamp(frame_n + n)
+    if frame_n > 200000 { full = true }
+    if n > 1 and quiet == 0 { if wide_n < WIDES {
+        wides[wide_n] = Wide_(inst: cur_inst, off: at_, n: n)
+        wide_n += 1
+    } else { wides_lost = true } }
+    return at_
+}
+fn next_id() -> u32 {
+    uid = clamp(uid + 1, 1..0x40000000)
+    return uid
+}
+
+// ---------------------------------------------------------------- facts about values
+fn fresh(v: Val) -> bool { return v.ep == epoch }
+fn high(v: Val) -> i128 {
+    var h = v.hi
+    if fresh(v) { for r in v.u { if r.k < TERMS { h = min(h, clamp(top_of(0, r.k), Whole) + r.d) } } }
+    return h
+}
+fn low(v: Val) -> i128 {
+    var h = v.lo
+    if fresh(v) { for r in v.l { if r.k < TERMS { h = max(h, clamp(low_of(0, r.k), Whole) + r.d) } } }
+    return h
+}
+struct Span_ { lo: i128, hi: i128 }
+fn tight(v: Val) -> Span_ {
+    let l = low(v)
+    let h = high(v)
+    return if l > h { Span_(lo: v.lo, hi: v.hi) } else { Span_(lo: l, hi: h) }
+}
+fn below(a: Val, b: Val, d: i64) -> bool { // is a <= b + d proven?
+    if tight(a).hi <= clamp(tight(b).lo, Whole) + d { return true }
+    if not fresh(a) or not fresh(b) { return false }
+    for p in a.u { if p.k < TERMS {
+        for q in b.l { if q.k < TERMS {
+            let g = gap(0, p.k, q.k)
+            if g != INF and g + p.d <= q.d + d { return true }
+        } }
+    } }
+    return false
+}
+fn learn(k: Tm, v: Val) {                  // quantity k equals v
+    zone_add(0, k, 0, lim(v.hi))
+    zone_add(0, 0, k, lim(-clamp(v.lo, Whole)))
+    if not fresh(v) { return }
+    for r in v.u { if r.k < TERMS and r.k != k { zone_add(0, k, r.k, r.d) } }
+    for r in v.l { if r.k < TERMS and r.k != k { zone_add(0, r.k, k, lim(-r.d)) } }
+}
+fn less(a: Val, b: Val, d: i64) {          // records a <= b + d
+    let hb = clamp(tight(b).hi, Whole)
+    let la = clamp(tight(a).lo, Whole)
+    if fresh(a) { for p in a.l { if p.k < TERMS {
+        zone_add(0, p.k, 0, lim(hb + d - p.d))
+        if fresh(b) { for q in b.u { if q.k < TERMS { zone_add(0, p.k, q.k, lim(clamp(q.d, i128) + d - p.d)) } } }
+    } } }
+    if fresh(b) { for q in b.u { if q.k < TERMS { zone_add(0, 0, q.k, lim(-(la - d - q.d))) } } }
+}
+fn assume(op: T, a: Val, b: Val) {
+    match op {
+        T.Lt => less(a, b, -1)
+        T.Le => less(a, b, 0)
+        T.Gt => less(b, a, -1)
+        T.Ge => less(b, a, 0)
+        T.Eq => {
+            less(a, b, 0)
+            less(b, a, 0)
+        }
+        else => {
+            not_equal(a, b)
+            not_equal(b, a)
+        }
+    }
+}
+fn not_equal(a: Val, b: Val) {             // a bound equal to exactly b moves back by one
+    if b.lo != b.hi { return }
+    for p in a.u { if p.k < TERMS and fresh(a) {
+        for q in a.l { if q.k == p.k and q.d == p.d {
+            let c = clamp(b.lo, Whole) - p.d
+            if c == low_of(0, p.k) { zone_add(0, 0, p.k, lim(-(c + 1))) } else if c == top_of(0, p.k) { zone_add(0, p.k, 0, lim(c - 1)) }
+        } }
+    } }
+}
+fn negated(op: T) -> T {
+    return match op {
+        T.Lt => T.Ge
+        T.Le => T.Gt
+        T.Gt => T.Le
+        T.Ge => T.Lt
+        T.Eq => T.Ne
+        else => T.Eq
+    }
+}
+fn decided(op: T, a: Val, b: Val) -> 0..=2 {               // 1: always true, 0: always false, 2: unknown
+    let r: 0..=2 = match op {
+        T.Lt => if below(a, b, -1) { 1 } else if below(b, a, 0) { 0 } else { 2 }
+        T.Le => if below(a, b, 0) { 1 } else if below(b, a, -1) { 0 } else { 2 }
+        T.Gt => if below(b, a, -1) { 1 } else if below(a, b, 0) { 0 } else { 2 }
+        T.Ge => if below(b, a, 0) { 1 } else if below(a, b, -1) { 0 } else { 2 }
+        else => {
+            let same = below(a, b, 0) and below(b, a, 0)
+            let apart = below(a, b, -1) or below(b, a, -1)
+            if same { if op == T.Eq { 1 } else { 0 } } else if apart { if op == T.Eq { 0 } else { 1 } } else { 2 }
+        }
+    }
+    return r
+}
+fn guard_fails() {                         // the current operation may fail: the present state joins that of the `else`
+    zone_join(risk_z, 0)
+    risks = clamp(risks + 1)
+}
+// Checks 0 <= i < len (or <= len for the end of a slice). Returns the fallback label, 0 if proven.
+var proof_n: u32 = 0
+fn count_proof() { if quiet == 0 { proof_n = clamp(proof_n + 1) } }
+fn check_index(i: Val, len: Val, inclusive: bool, n: Nid) -> u32 {
+    let d: i64 = if inclusive { 0 } else { -1 }
+    let r = tight(i)
+    if r.lo >= 0 and below(i, len, d) {
+        count_proof()
+        return 0
+    }
+    if risk {
+        guard_fails()
+        var z = int_val(0, 0)
+        z.cst = true
+        less(z, i, 0)
+        less(i, len, d)
+        return risk_lab
+    }
+    if failed { return 0 }
+    var m: Text = zero
+    text_str(mut m, if inclusive { "slice end not proven: it is " } else { "index not proven: it is " })
+    range_text(mut m, r.lo, r.hi)
+    text_str(mut m, ", the length ")
+    let q = tight(len)
+    range_text(mut m, q.lo, q.hi)
+    node_fix(201, n, m, "add `else value`, or check first: if i < t.len {{ ... }}", Fix.ElseZero)
+    return 0
+}
+
+// ---------------------------------------------------------------- tracked quantities of places
+fn place_term(p: Plc) -> Tm {
+    if not p.known or not is_int(p.t) { return TERMS }
+    let f = find_term(p.own, p.path, p.depth)
+    if f < TERMS { return f }
+    let k = new_term(p.own, p.path, p.depth, tys[p.t].lo, tys[p.t].hi)
+    if k < TERMS { for c in p.path { if moving(c) { terms[k].on = clamp(c & 0xFF, 0..=TERMS) } } }
+    return k
+}
+fn len_term(own: u32, path: [3]u32, depth: 0..=3) -> Tm {
+    if depth >= 3 { return TERMS }
+    var q = path
+    q[depth] = S_LEN
+    let f = find_term(own, q, depth + 1)
+    return if f < TERMS { f } else { new_term(own, q, depth + 1, 0, MAXCELL) }
+}
+fn term_val(k: Tm, lo: i128, hi: i128) -> Val {
+    var v = int_val(lo, hi)
+    if k < TERMS {
+        v.lo = max(lo, low_of(0, k))
+        v.hi = min(hi, top_of(0, k))
+        if v.lo > v.hi {
+            v.lo = lo
+            v.hi = hi
+        }
+        v.u[0] = Rel(k: k, d: 0)
+        v.l[0] = Rel(k: k, d: 0)
+    }
+    return v
+}
+// When nearly all the room is taken, forget the quantities nothing useful is known about
+fn tidy() {
+    var used_ = 0
+    for t in terms { if t.used { used_ = clamp(used_ + 1) } }
+    if used_ < 34 { return }
+    epoch = wrap(epoch + 1)
+    for k in 1..TERMS {
+        if not terms[k].used or terms[k].owner >= 0x40000000 { continue }
+        var useful = false
+        for z in 0..ztop { if z < ZONES {
+            for j in 0..term_hi { if j != k {
+                if j == 0 {
+                    if zones[z].d[k][0] < lim(terms[k].hi) or zones[z].d[0][k] < lim(-clamp(terms[k].lo, Whole)) { useful = true }
+                } else {
+                    let a = plus(zones[z].d[k][0], zones[z].d[0][j])
+                    let b = plus(zones[z].d[j][0], zones[z].d[0][k])
+                    if zones[z].d[k][j] < a or zones[z].d[j][k] < b { useful = true }
+                }
+            } }
+        } }
+        if not useful or used_ > 44 and terms[k].depth > 0 { free_term(k) }
+    }
+}
+
+// ---------------------------------------------------------------- local variables
+fn declare(s: Sym, t: Tid, lo: i128, hi: i128, how: How, off: Cells, changes: bool, n: Nid) -> 0..=LOCALS {
+    if s != S_ANY {
+        if find_var(s) < LOCALS {
+            name_error(101, n, "`", s, "` already exists here", "Borne forbids shadowing: choose another name")
+            return LOCALS
+        }
+        let g = gsym[s].k
+        if g == G.Builtin or g == G.Prim {
+            name_error(101, n, "`", s, "` is reserved by the language", "")
+            return LOCALS
+        }
+        if g != G.Nothing and not from_library(s) and mod_of(gsym[s].at) == mod_of(nds[n].at) {      // like the host compiler: in the same file
+            name_error(101, n, "`", s, "` shadows a global definition", "choose another name")
+            return LOCALS
+        }
+    }
+    if var_n >= LOCALS {
+        full = true
+        return LOCALS
+    }
+    vars[var_n] = Var_(s: if s == S_ANY { 0 } else { s }, t: t, lo: lo, hi: hi, how: how, off: off, changes: changes, id: next_id(), bad: t == Y_BAD, at: nds[n].at)
+    note_var(vars[var_n])
+    var_n += 1
+    return var_n - 1
+}
+fn leave(mark: 0..=LOCALS) {                 // end of scope
+    if quiet == 0 { for v in vars[min(mark, var_n)..var_n] {
+        for k in reversed 0..seen_n {
+            if seen[k].inst != cur_inst { break }
+            if seen[k].s == v.s and seen[k].to == CODE {
+                seen[k].to = code_n
+                break
+            }
+        }
+    } }
+    while var_n > mark {
+        var_n -= 1
+        var any = false
+        for k in 1..term_hi { if terms[k].used and terms[k].owner == vars[var_n].id {
+            free_term(k)
+            any = true
+        } }
+        if any { epoch = wrap(epoch + 1) }
+    }
+}
+// Variable records for the debugger
+struct Seen { inst: 0..=INSTS, s: Sym, t: Tid, how: How, off: Cells, from: 0..=CODE, to: 0..=CODE }
+var seen: [1500]Seen = zero
+var seen_n: 0..=1500 = 0
+fn note_var(v: Var_) {
+    if quiet > 0 or v.s == 0 or seen_n >= 1500 { return }
+    seen[seen_n] = Seen(inst: cur_inst, s: v.s, t: v.t, how: v.how, off: v.off, from: code_n, to: CODE)
+    seen_n += 1
+}
+// What the compiler proved at each name of the program: shown by the editor
+struct Fact { at: At, end: At, t: Tid, lo: i128, hi: i128, rel: Sym, sub: Sym, d: i64, on: bool }
+const FACTS = 5000
+var facts: [FACTS]Fact = zero
+var fact_n: 0..=FACTS = 0
+fn note_fact(n: Nid, v: Val) {
+    if quiet > 0 or fact_n >= FACTS { return }
+    var f = Fact(at: nds[n].from, end: nds[n].to, t: v.t, lo: v.lo, hi: v.hi, rel: 0, sub: 0, d: 0, on: false)
+    if is_int(v.t) and v.u[0].k < TERMS {
+        let k = v.u[0].k
+        for j in 1..term_hi {              // relation to another named quantity, preferably the length of an array
+            if j == k or not terms[j].used or f.sub == S_LEN and f.on { continue }
+            let g = zones[0].d[k][j]
+            if g > 1 or g < -4096 { continue }
+            for w_ in vars[0..var_n] { if w_.id == terms[j].owner and w_.s != nds[n].s {
+                if terms[j].depth == 0 or terms[j].depth == 1 and terms[j].path[0] < 0x40000000 {
+                    f.rel = w_.s
+                    f.sub = if terms[j].depth == 1 { clamp(terms[j].path[0]) } else { 0 }
+                    f.d = g
+                    f.on = true
+                }
+            } }
+        }
+    }
+    facts[fact_n] = f
+    fact_n += 1
+}
+
+// ---------------------------------------------------------------- conversions
+fn coerce(v: Val, t: Tid, n: Nid) -> Val { // the value on the stack becomes of type t, or an error
+    if v.t == Y_NEVER or v.t == Y_BAD or t == Y_BAD { return v }
+    if is_int(t) and is_int(v.t) {
+        let r = tight(v)
+        if r.lo < tys[t].lo or r.hi > tys[t].hi {
+            if not failed {
+                var m: Text = zero
+                text_str(mut m, "possible overflow: ")
+                range_text(mut m, r.lo, r.hi)
+                text_str(mut m, ", ")
+                type_text(mut m, t)
+                text_str(mut m, " accepts ")
+                range_text(mut m, tys[t].lo, tys[t].hi)
+                node_fix(200, n, m, "clamp(x) saturates, wrap(x) computes modulo, fit(x) else value handles the case", Fix.Clamp)
+            }
+            failed = true
+        }
+        if not failed { count_proof() }
+        if paranoid { emit(B.Check, t, 0, 0) }
+        var w_ = v
+        w_.t = t
+        w_.lo = max(r.lo, tys[t].lo)
+        w_.hi = min(r.hi, tys[t].hi)
+        return w_
+    }
+    if v.t == t { return v }
+    if tys[t].k == Ty.Slice and v.t == Y_STR and tys[t].el == Y_U8 { return v }
+    let ok = compatible(v.t, t)
+    if not ok {
+        mismatch(n, t, v.t, if is_float(t) and (is_int(v.t) or is_float(v.t)) { "convert explicitly: f64(x) or f32(x)" } else if is_int(t) and is_float(v.t) { "convert explicitly: int(x), then clamp or fit" } else if tys[v.t].k == Ty.Opt { "unwrap it: `x else value` or `if let y = x {{ ... }}`" } else { "" })
+        failed = true
+    }
+    var w_ = v
+    w_.t = t
+    return w_
+}
+// Arrays and slices of integers: a smaller interval is fine for reading
+fn compatible(a: Tid, b: Tid) -> bool {
+    var x = a
+    var y = b
+    for _ in 0..12 {
+        if x == y { return true }
+        let p = tys[x]
+        let q = tys[y]
+        if p.k != q.k { return false }
+        match p.k {
+            Ty.Int => return p.lo >= q.lo and p.hi <= q.hi
+            Ty.Arr => if p.n != q.n { return false }
+            Ty.Slice, Ty.Opt => { }
+            else => return false
+        }
+        x = p.el
+        y = q.el
+    }
+    return false
+}
+fn need_address(p: Plc) {                  // pushes the address of the place
+    match p.w {
+        Where.Frame => emit(B.Lea, clamp(p.off), 0, 0)
+        Where.Abs => emit(B.Push, 0, clamp(p.off), 0)
+        Where.Stack => { if p.off != 0 { emit(B.AddK, 0, clamp(p.off), 0) } }
+        Where.Pair => { }
+    }
+}
+fn load(p: Plc) -> Val {
+    if not p.ok { return val(Y_BAD) }
+    if is_agg(p.t) or p.w == Where.Pair {
+        need_address(p)
+        var v = val(p.t)
+        v.lo = p.len.lo
+        v.hi = p.len.hi
+        v.u = p.len.u
+        v.l = p.len.l
+        v.cst = p.len.cst
+        v.ep = p.len.ep
+        return v
+    }
+    if p.t == Y_STR or tys[p.t].k == Ty.Slice {
+        need_address(p)
+        emit(B.Ld2, 0, 0, 0)
+        var v = val(p.t)
+        let l = if p.known { term_val(len_term(p.own, p.path, p.depth), 0, MAXCELL) } else { int_val(0, MAXCELL) }
+        v.lo = l.lo
+        v.hi = l.hi
+        v.u = l.u
+        v.l = l.l
+        v.ep = epoch
+        return v
+    }
+    if p.w == Where.Frame { emit(if signed(p.t) { B.LdFs } else { B.LdF }, clamp(p.off), type_width(p.t), 0) } else {
+        need_address(p)
+        emit(if signed(p.t) { B.Lds } else { B.Ld }, 0, type_width(p.t), 0)
+    }
+    if is_int(p.t) {
+        var v = term_val(place_term(p), tys[p.t].lo, tys[p.t].hi)
+        v.t = p.t
+        return v
+    }
+    return val(p.t)
+}
+// Stores the top of the stack (scalar or text) into the place; its address, if any, is above
+fn store(p: Plc) {
+    if p.t == Y_STR {
+        need_address(p)
+        emit(B.St2, 0, 0, 0)
+        return
+    }
+    if p.w == Where.Frame { emit(B.StF, clamp(p.off), type_width(p.t), 0) } else {
+        need_address(p)
+        emit(B.St, 0, type_width(p.t), 0)
+    }
+}
+fn frame_place(t: Tid, off: Cells) -> Plc {
+    return Plc(t: t, w: Where.Frame, off: off, own: 0, path: zero, depth: 0, known: false, changes: true, s: 0, len: int_val(0, 0), ok: true)
+}
+fn bad_place() -> Plc {
+    failed = true
+    var p = frame_place(Y_BAD, 0)
+    p.ok = false
+    return p
+}
+fn var_place(v: Var_) -> Plc {
+    var p = Plc(t: v.t, w: match v.how {
+        How.Cell => Where.Frame
+        How.Ref => Where.Stack
+        How.Fixed => Where.Abs
+    }, off: if v.how == How.Ref { 0 } else { v.off }, own: v.id, path: zero, depth: 0, known: true, changes: v.changes, s: v.s, len: int_val(0, 0), ok: not v.bad)
+    if v.bad { failed = true }
+    if v.how == How.Ref { emit(B.LdF, clamp(v.off), 23, 0) }
+    return p
+}
+fn is_place(n: Nid) -> bool {
+    var e = n
+    for _ in 0..200 {
+        let k = nds[e].k
+        if k == K.Field or k == K.Index or k == K.Slice { e = nds[e].a } else { break }
+    }
+    if nds[e].k != K.Name { return false }
+    let s = nds[e].s
+    if find_var(s) < LOCALS { return true }
+    let g = gsym[s]
+    return g.k == G.Var or g.k == G.Const and const_is_var(g.i)
+}
+fn const_is_var(i: u32) -> bool {
+    if i >= 600 { return false }
+    return consts_[i].done and consts_[i].v.k == Ck.Var
+}
+
+// ---------------------------------------------------------------- places: x, x.field, x[i]
+fn place(n: Nid, to_write: bool, deep: Deep) -> Plc decreases deep {
+    if deep == 0 { return bad_place() }
+    let p = place0(n, deep - 1)
+    if to_write and p.ok and not p.changes {
+        name_error(301, n, "`", p.s, "` cannot be modified", "declare with var, or mut as a parameter")
+        return bad_place()
+    }
+    return p
+}
+fn place0(n: Nid, deep: Deep) -> Plc decreases deep {
+    if deep == 0 { return bad_place() }
+    let k = nds[n].k
+    if k == K.Name {
+        let s = nds[n].s
+        let i = find_var(s)
+        if i < LOCALS {
+            if vars[i].bad { return bad_place() }
+            return var_place(vars[i])
+        }
+        let g = gsym[s]
+        if g.k == G.Var and g.i < GLOBS { return var_place(globs[g.i]) }
+        if g.k == G.Const and const_is_var(g.i) and g.i < 600 { return var_place(globs[clamp(consts_[g.i].v.v, 0..GLOBS)]) }
+        if g.k == G.Const { name_error(301, n, "`", s, "` is a constant", "") } else { unknown_name(n, s, "unknown name") }
+        return bad_place()
+    }
+    if k == K.Field {
+        var b = base(nds[n].a, deep - 1)
+        if not b.ok { return bad_place() }
+        if tys[b.t].k != Ty.Struct {
+            if not failed {
+                var m: Text = zero
+                type_text(mut m, b.t)
+                text_str(mut m, " has no field `")
+                sym_text(mut m, nds[n].s)
+                text_str(mut m, "`")
+                node_error(110, n, m, if tys[b.t].k == Ty.Enum { "use match" } else if tys[b.t].k == Ty.Opt { "unwrap with if let or else" } else { "" })
+            }
+            return bad_place()
+        }
+        let f = find_member(b.t, nds[n].s)
+        if f >= 2000 {
+            var m: Text = zero
+            type_text(mut m, b.t)
+            text_str(mut m, " has no field `")
+            sym_text(mut m, nds[n].s)
+            text_str(mut m, "`")
+            node_error(100, n, m, "")
+            return bad_place()
+        }
+        b.t = membs[f].t
+        b.off = clamp(b.off + membs[f].off)
+        return deeper(b, nds[n].s)
+    }
+    if k == K.Index {
+        var b = base(nds[n].a, deep - 1)
+        if not b.ok { return bad_place() }
+        let bk = tys[b.t].k
+        if bk != Ty.Arr and bk != Ty.Slice and bk != Ty.Str {
+            if not failed {
+                var m: Text = zero
+                type_text(mut m, b.t)
+                text_str(mut m, " cannot be indexed")
+                node_error(110, n, m, "")
+            }
+            return bad_place()
+        }
+        let el: Tid = if bk == Ty.Str { Y_U8 } else { tys[b.t].el }
+        let size = tys[el].size
+        if bk == Ty.Arr { need_address(b) }
+        let len = if bk == Ty.Arr { const_len(tys[b.t].n) } else { push_pair(b) }
+        let i = expr(nds[n].b, 0, deep - 1)
+        if not is_int(i.t) {
+            mismatch(nds[n].b, Y_INT, i.t, "an index is an integer")
+            return bad_place()
+        }
+        let c = check_index(i, len, false, n)
+        if bk == Ty.Arr { emit(B.Idx, clamp(size), clamp(tys[b.t].n), c) } else { emit(B.IdxV, clamp(size), 0, c) }
+        b.t = el
+        b.w = Where.Stack
+        b.off = 0
+        if i.cst and 0 <= i.lo < 0x3FFFFFFF { return deeper(b, 0x80000000 | clamp(i.lo, u32)) }
+        if fresh(i) and i.u[0].k < TERMS and i.u[0].k > 0 and i.u[0].k == i.l[0].k and i.u[0].d == 0 and i.l[0].d == 0 { return deeper(b, 0x40000000 | i.u[0].k) }
+        return deeper(b, ANY)
+    }
+    say_error(301, n, "memory place expected", "")
+    return bad_place()
+}
+fn const_len(n: Cells) -> Val {
+    var v = int_val(n, n)
+    v.cst = true
+    return v
+}
+fn deeper(b: Plc, step_: u32) -> Plc {
+    var p = b
+    if p.depth < 3 {
+        p.path[p.depth] = step_
+        p.depth += 1
+        if step_ == ANY { p.known = false }
+    } else { p.known = false }
+    return p
+}
+// Pushes (address, length) of a slice or text; returns its length
+fn push_pair(b: Plc) -> Val {
+    let v = load(b)
+    return Val(t: Y_INT, lo: v.lo, hi: v.hi, u: v.u, l: v.l, ep: v.ep, cst: v.cst)
+}
+fn base(n: Nid, deep: Deep) -> Plc decreases deep {
+    if deep == 0 { return bad_place() }
+    if is_place(n) and nds[n].k != K.Slice { return place0(n, deep - 1) }
+    let v = expr(n, 0, deep - 1)
+    if v.t == Y_BAD or v.t == Y_NEVER { return bad_place() }
+    var p = frame_place(v.t, 0)
+    p.changes = false
+    p.w = if v.t == Y_STR or tys[v.t].k == Ty.Slice { Where.Pair } else { Where.Stack }
+    p.len = Val(t: Y_INT, lo: v.lo, hi: v.hi, u: v.u, l: v.l, ep: v.ep, cst: v.cst)
+    return p
+}
+
+// ---------------------------------------------------------------- expressions
+fn is_ctor(n: Nid) -> Tid {                // Point(...), Shape.Circle(...), Shape.Empty where other variants carry data
+    let k = nds[n].k
+    if k == K.Call {
+        let f = nds[n].a
+        if nds[f].k == K.Name {
+            let g = gsym[nds[f].s]
+            if g.k == G.Rec and g.i < 200 { if not recs[g.i].many { return recs[g.i].t } }
+        }
+        if nds[f].k == K.Field { return enum_named(nds[f].a) }
+        return 0
+    }
+    if k == K.Field {
+        let t = enum_named(nds[n].a)
+        if t != 0 { if not recs[rec_of(t)].simple { return t } }
+    }
+    return 0
+}
+fn enum_named(n: Nid) -> Tid {
+    if nds[n].k != K.Name { return 0 }
+    if find_var(nds[n].s) < LOCALS { return 0 }
+    let g = gsym[nds[n].s]
+    if g.k == G.Rec and g.i < 200 { if recs[g.i].many { return recs[g.i].t } }
+    return 0
+}
+fn expr_as(n: Nid, t: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    if is_agg(t) {
+        let k = nds[n].k
+        if k == K.Zero or k == K.None or k == K.Array or k == K.Repeat or is_ctor(n) != 0 or tys[t].k == Ty.Opt {
+            let off = new_cells(size_of(t, DEEP))
+            into(n, off, t, deep - 1)
+            emit(B.Lea, clamp(off), 0, 0)
+            return val(if zones[0].dead { Y_NEVER } else { t })
+        }
+    }
+    return coerce(expr(n, t, deep - 1), t, n)
+}
+// Builds n, of type t, directly in the frame, starting at off
+fn into(n: Nid, off: Cells, t: Tid, deep: Deep) decreases deep {
+    if deep == 0 or t == Y_BAD {
+        failed = true
+        return
+    }
+    let k = nds[n].k
+    let size = size_of(t, DEEP)
+    let tk = tys[t].k
+    if k == K.Zero {
+        if not zero_fits(t, DEEP) { say_error(110, n, "zero is not a value of this type", "") }
+        emit(B.Lea, clamp(off), 0, 0)
+        emit(B.Clear, clamp(size), 0, 0)
+        return
+    }
+    if tk == Ty.Opt {
+        let el = tys[t].el
+        let tag: Cells = clamp(off + size - 1)
+        if k == K.None {
+            emit(B.Push, 0, 0, 0)
+            emit(B.StF, clamp(tag), 0, 0)
+            return
+        }
+        if is_agg(el) and tys[el].k != Ty.Opt and (k == K.Array or k == K.Repeat or is_ctor(n) != 0) { into(n, off, el, deep - 1) } else {
+            let v = expr(n, if k == K.If or k == K.Match or k == K.Else { t } else { el }, deep - 1)
+            if v.t == Y_NEVER or v.t == Y_BAD { return }
+            if v.t == t {
+                emit(B.Lea, clamp(off), 0, 0)
+                emit(B.Copy, clamp(size), 1, 0)
+                return
+            }
+            _ = coerce(v, el, n)
+            settle(off, el)
+        }
+        emit(B.Push, 0, 1, 0)
+        emit(B.StF, clamp(tag), 0, 0)
+        return
+    }
+    if tk == Ty.Arr and k == K.Array {
+        let el = tys[t].el
+        let es = tys[el].size
+        var i: Cells = 0
+        var e = nds[n].a
+        while e != 0 {
+            if i < tys[t].n { put_node(e, clamp(off + i * es), el, deep - 1) }
+            i = clamp(i + 1)
+            e = nds[e].next
+        }
+        if i != tys[t].n { count_error(n, i, tys[t].n) }
+        return
+    }
+    if tk == Ty.Arr and k == K.Repeat {
+        let el = tys[t].el
+        let c = const_int(nds[n].b, deep - 1) else return
+        if c != tys[t].n {
+            count_error(n, clamp(c), tys[t].n)
+            return
+        }
+        put_node(nds[n].a, off, el, deep - 1)
+        emit(B.Lea, clamp(off), 0, 0)
+        emit(B.Fill, clamp(tys[el].size), clamp(size), 0)
+        return
+    }
+    let ct = is_ctor(n)
+    if ct != 0 and ct == t {
+        let r = rec_of(t)
+        if not recs[r].many {
+            build(n, off, recs[r].first, recs[r].count, deep - 1)
+            return
+        }
+        let f = if k == K.Call { nds[n].a } else { n }
+        let m = find_member(t, nds[f].s)
+        if m >= 2000 {
+            name_error(100, f, "unknown variant `", nds[f].s, "`", "")
+            return
+        }
+        if k == K.Call { build(n, off, membs[m].first, membs[m].count, deep - 1) } else if membs[m].count > 0 { say_error(110, n, "this variant expects data", "") }
+        emit(B.Push, 0, m - recs[r].first, 0)
+        emit(B.StF, clamp(off), 0, 0)
+        return
+    }
+    let v = coerce(expr(n, t, deep - 1), t, n)
+    if v.t == Y_NEVER { return }
+    settle(off, t)
+}
+fn settle(off: Cells, t: Tid) {            // top of the stack -> frame
+    if is_agg(t) {
+        emit(B.Lea, clamp(off), 0, 0)
+        emit(B.Copy, clamp(tys[t].size), 1, 0)
+    } else { store(frame_place(t, off)) }
+}
+fn count_error(n: Nid, got_: Cells, want: Cells) {
+    var m: Text = zero
+    format(mut m, "{got_} element(s) instead of {want}")
+    node_error(110, n, m, "")
+}
+fn put_node(n: Nid, off: Cells, t: Tid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    if is_agg(t) { into(n, off, t, deep - 1) } else {
+        _ = expr_as(n, t, deep - 1)
+        settle(off, t)
+    }
+}
+// Arguments, named or in order, stored in fields first..first+count
+fn build(n: Nid, off: Cells, first: 0..=2000, count: 0..=300, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    var given: 0..=300 = 0
+    var a = nds[n].b
+    while a != 0 {
+        given = clamp(given + 1)
+        a = nds[a].next
+    }
+    if given != count {
+        var m: Text = zero
+        format(mut m, "{given} value(s) instead of {count}")
+        node_error(110, n, m, "")
+        return
+    }
+    for i in 0..count {
+        let f = first + i
+        if f >= 2000 { return }
+        a = nds[n].b
+        var pos: 0..=300 = 0
+        var hit: Nid = 0
+        while a != 0 {
+            if nds[a].s == membs[f].s and nds[a].s != 0 or nds[a].s == 0 and pos == i { hit = a }
+            pos = clamp(pos + 1)
+            a = nds[a].next
+        }
+        if hit == 0 {
+            name_error(110, n, "field `", membs[f].s, "` missing", "")
+            return
+        }
+        put_node(nds[hit].a, clamp(off + membs[f].off), membs[f].t, deep - 1)
+    }
+}
+fn text_value(piece: u32) -> Val {         // constant text: placed once in memory
+    let i: 0..4000 = clamp(piece)
+    let len = if piece < 4000 { pieces[i].len } else { 0 }
+    if quiet == 0 and piece < 4000 {
+        if piece_at[i] == 0 and len > 0 {
+            piece_at[i] = data_n
+            add_init(data_n, 1, i, true)
+            data_n = clamp(data_n + len)
+        }
+        emit(B.Push, 0, clamp(piece_at[i]), 0)
+    } else { emit(B.Push, 0, 0, 0) }
+    emit(B.Push, 0, len, 0)
+    var v = val(Y_STR)
+    v.lo = len
+    v.hi = len
+    v.cst = true
+    return v
+}
+fn add_init(at_: Cells, count: Cells, v: u64, text_: bool) {
+    if init_n >= INITS {
+        full = true
+        return
+    }
+    inits[init_n] = Init(at: at_, count: count, v: v, text: text_)
+    init_n += 1
+}
+fn float_val(bits: i128, want: Tid) -> Val {
+    let w_: u64 = if want == Y_F32 { float_bits(f64(f32(float_from_bits(clamp(bits))))) } else { clamp(bits) }
+    push_int(w_)
+    return val(if want == Y_F32 { Y_F32 } else { Y_F64 })
+}
+fn expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 {
+        say_error(10, n, "expression nested too deep", "split it with let")
+        return val(Y_BAD)
+    }
+    match nds[n].k {
+        K.Int => {
+            let v = nums[nds[n].v] else 0
+            if is_float(want) { return float_val(float_bits(f64(clamp(v, i64))), want) }
+            return const_val(v)
+        }
+        K.Float => return float_val(nums[nds[n].v] else 0, want)
+        K.Bool => {
+            emit(B.Push, 0, if nds[n].flag { 1 } else { 0 }, 0)
+            return val(Y_BOOL)
+        }
+        K.Str => return text_value(nds[n].v)
+        K.Interp => {
+            if nds[n].a == 0 { return text_value(4000) }
+            say_error(110, n, "a text with {{…}} can only be used in print, write or format", "format(mut text, \"…{{x}}…\")")
+            return val(Y_BAD)
+        }
+        K.None => {
+            if tys[want].k == Ty.Opt { return expr_as(n, want, deep - 1) }
+            say_error(110, n, "none without an expected type ?T", "")
+            return val(Y_BAD)
+        }
+        K.Zero => return zero_expr(n, want, deep - 1)
+        K.Array, K.Repeat => {
+            if tys[want].k == Ty.Arr { return expr_as(n, want, deep - 1) }
+            say_error(110, n, "an array literal needs a type", "let t: [3]u8 = [1, 2, 3]")
+            return val(Y_BAD)
+        }
+        K.Name => return name_expr(n, want, deep - 1)
+        K.Field => return field_expr(n, want, deep - 1)
+        K.Index => return load(place(n, false, deep - 1))
+        K.Slice => return slice_expr(n, deep - 1)
+        K.Call => return call_expr(n, want, deep - 1)
+        K.If => return if_expr(n, want, true, deep - 1)
+        K.Match => return match_expr(n, want, true, deep - 1)
+        K.Else => return else_expr(n, want, deep - 1)
+        K.And, K.Or, K.Not => return logic_expr(n, deep - 1)
+        K.Cmp => {
+            _ = compare(n, deep - 1)
+            return val(Y_BOOL)
+        }
+        K.Bin => return bin_expr(n, want, deep - 1)
+        K.Neg => {
+            let v = expr(nds[n].a, want, deep - 1)
+            if is_float(v.t) {
+                emit(B.FNeg, 0, 0, 0)
+                return v
+            }
+            if not is_int(v.t) {
+                mismatch(n, Y_INT, v.t, "")
+                return val(Y_BAD)
+            }
+            var z = int_val(0, 0)
+            z.cst = true
+            emit(B.Neg, 0, 0, 0)
+            let r = arith_val(T.Minus, z, v, n)
+            mark_all(v, v, r)
+            return r
+        }
+        K.Inv => {
+            let v = expr(nds[n].a, 0, deep - 1)
+            if not is_int(v.t) {
+                mismatch(n, Y_INT, v.t, "")
+                return val(Y_BAD)
+            }
+            emit(B.Inv, 0, 0, 0)
+            let r = arith_val(T.Minus, const_neg_one(), v, n)
+            mark_all(v, v, r)
+            return r
+        }
+        else => {
+            say_error(110, n, "expression expected", "")
+            return val(Y_BAD)
+        }
+    }
+}
+fn const_neg_one() -> Val {
+    var v = int_val(-1, -1)
+    v.cst = true
+    return v
+}
+fn zero_expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    if want == 0 {
+        say_error(110, n, "zero without an expected type", "")
+        return val(Y_BAD)
+    }
+    if is_agg(want) { return expr_as(n, want, deep - 1) }
+    if want == Y_STR { return text_value(4000) }
+    if is_int(want) { return const_val(0) }
+    emit(B.Push, 0, 0, 0)
+    return val(want)
+}
+fn name_expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let s = nds[n].s
+    if find_var(s) >= LOCALS {
+        let g = gsym[s]
+        if g.k == G.Fn or g.k == G.Builtin {
+            name_error(110, n, "`", s, "` is a function: add ( )", "")
+            return val(Y_BAD)
+        }
+        if g.k == G.Rec or g.k == G.Prim or g.k == G.Alias {
+            name_error(110, n, "`", s, "` is a type", "")
+            return val(Y_BAD)
+        }
+        if g.k == G.Const {
+            let c = const_of(clamp(g.i), deep - 1)
+            match c.k {
+                Ck.Int => {
+                    if is_float(want) { return float_val(float_bits(f64(clamp(c.v, i64))), want) }
+                    return const_val(c.v)
+                }
+                Ck.Float => return float_val(c.v, want)
+                Ck.Bool => {
+                    push_int(c.v)
+                    return val(Y_BOOL)
+                }
+                Ck.Text => return text_value(if c.v == 0 and nds[consts_[clamp(g.i, 0..600)].node].k == K.Nothing { 4000 } else { clamp(c.v) })
+                Ck.Var => { }
+                else => {
+                    failed = true
+                    return val(Y_BAD)
+                }
+            }
+        }
+    }
+    let v = load(place0(n, deep - 1))
+    note_fact(n, v)
+    return v
+}
+fn field_expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let e = enum_named(nds[n].a)
+    if e != 0 {
+        if not recs[rec_of(e)].simple { return expr_as(n, e, deep - 1) }
+        let m = find_member(e, nds[n].s)
+        if m >= 2000 {
+            name_error(100, n, "unknown variant `", nds[n].s, "`", "")
+            return val(Y_BAD)
+        }
+        emit(B.Push, 0, m - recs[rec_of(e)].first, 0)
+        return val(e)
+    }
+    let s = nds[n].s
+    if s == S_LEN or s == S_INDEX {
+        let mark = code_n
+        let b = base(nds[n].a, deep - 1)
+        if not b.ok { return val(Y_BAD) }
+        let k = tys[b.t].k
+        if s == S_LEN and k == Ty.Arr {
+            if b.w == Where.Stack { emit(B.Pop, 1, 0, 0) }
+            return const_val(tys[b.t].n)
+        }
+        if s == S_LEN and (k == Ty.Slice or k == Ty.Str) {
+            if b.w == Where.Frame { emit(B.LdF, clamp(b.off + 1), 23, 0) } else {
+                need_address(b)
+                if b.w != Where.Pair { emit(B.Ld2, 0, 0, 0) }
+                emit(B.Cut2, 0, 0, 0)
+            }
+            if b.w == Where.Pair { return b.len }
+            return if b.known { term_val(len_term(b.own, b.path, b.depth), 0, MAXCELL) } else { int_val(0, MAXCELL) }
+        }
+        if s == S_INDEX and k == Ty.Enum {
+            if is_simple(b.t) { _ = load(b) } else {
+                need_address(b)
+                emit(B.Ld, 0, 0, 0)
+            }
+            return int_val(0, max(recs[rec_of(b.t)].count - 1, 0))
+        }
+        if quiet == 0 and mark < code_n { code_n = mark }
+    }
+    _ = want
+    return load(place(n, false, deep - 1))
+}
+fn slice_expr(n: Nid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let b = base(nds[n].a, deep - 1)
+    if not b.ok { return val(Y_BAD) }
+    let k = tys[b.t].k
+    if k != Ty.Arr and k != Ty.Slice and k != Ty.Str {
+        say_error(110, n, "this value cannot be sliced", "")
+        return val(Y_BAD)
+    }
+    let el: Tid = if k == Ty.Str { Y_U8 } else { tys[b.t].el }
+    // stack: address, length, start, end
+    var len = const_len(tys[b.t].n)
+    if k == Ty.Arr {
+        need_address(b)
+        push_int(tys[b.t].n)
+    } else { len = push_pair(b) }
+    var lo = int_val(0, 0)
+    lo.cst = true
+    if nds[n].b != 0 { lo = expr(nds[n].b, 0, deep - 1) } else { push_int(0) }
+    var hi = len
+    if nds[n].c != 0 {
+        hi = expr(nds[n].c, 0, deep - 1)
+        if nds[n].flag and is_int(hi.t) {
+            emit(B.AddK, 0, 1, 0)
+            hi = arith_val(T.Plus, hi, one(), n)
+        }
+    } else { emit(B.Dup, 1, 0, 0) }        // the length, two cells below
+    if not is_int(lo.t) or not is_int(hi.t) {
+        say_error(110, n, "integer bound expected", "")
+        return val(Y_BAD)
+    }
+    var c = check_index(hi, len, true, n)
+    if not (tight(lo).lo >= 0 and below(lo, hi, 0)) {
+        if risk { c = max(c, check_index(lo, hi, true, n)) } else if not failed {
+            var m: Text = zero
+            text_str(mut m, "slice not proven: start ")
+            range_text(mut m, tight(lo).lo, tight(lo).hi)
+            text_str(mut m, ", end ")
+            range_text(mut m, tight(hi).lo, tight(hi).hi)
+            node_error(203, n, m, "check with `if a <= b {{ ... }}`")
+        }
+    }
+    emit(B.IdxV, clamp(tys[el].size), 1, c)
+    var ln = if lo.cst and lo.lo == 0 { hi } else { arith_val(T.Minus, hi, lo, n) }
+    let r = tight(ln)
+    var v = val(if k == Ty.Str { Y_STR } else { new_type(Ty.Slice, 0, 0, el, 0, 2, 0) })
+    v.lo = max(r.lo, 0)
+    v.hi = clamp(r.hi, 0..=MAXCELL)
+    v.u = ln.u
+    v.l = ln.l
+    v.ep = ln.ep
+    ln = v
+    return ln
+}
+fn one() -> Val {
+    var v = int_val(1, 1)
+    v.cst = true
+    return v
+}
+
+// ---------------------------------------------------------------- conditions
+// Compares and leaves a boolean on the stack. The operands are kept in cmp_a and cmp_b to derive facts.
+struct Pair_ { a: Val, b: Val, ok: bool }
+fn compare(n: Nid, deep: Deep) -> Pair_ decreases deep {
+    var r = Pair_(a: val(Y_BAD), b: val(Y_BAD), ok: false)
+    if deep == 0 { return r }
+    let op = nds[n].op
+    let x = nds[n].a
+    let y = nds[n].b
+    var hint: Tid = 0
+    if lone(x) { hint = type_of(y, deep - 1) }
+    let a = expr(x, hint, deep - 1)
+    let is_none = nds[y].k == K.None
+    if is_none and tys[a.t].k == Ty.Opt {
+        if op != T.Eq and op != T.Ne { say_error(110, n, "only == and != exist here", "") }
+        emit(B.AddK, 0, clamp(tys[a.t].size - 1), 0)
+        emit(B.Ld, 0, 0, 0)
+        if op == T.Eq { emit(B.Not, 0, 0, 0) }
+        return r
+    }
+    let b = expr(y, a.t, deep - 1)
+    if a.t == Y_BAD or b.t == Y_BAD or a.t == Y_NEVER or b.t == Y_NEVER { return r }
+    let eq = op == T.Eq or op == T.Ne
+    if is_int(a.t) and is_int(b.t) {
+        emit(match op {
+            T.Eq => B.Eq
+            T.Ne => B.Ne
+            T.Lt => B.Lt
+            T.Le => B.Le
+            T.Gt => B.Gt
+            else => B.Ge
+        }, 0, width(a) & width(b) & 7, 0)
+        r.a = a
+        r.b = b
+        r.ok = true
+        return r
+    }
+    if is_float(a.t) and a.t == b.t {
+        emit(match op {
+            T.Eq => B.FEq
+            T.Ne => B.FNe
+            T.Lt => B.FLt
+            T.Le => B.FLe
+            T.Gt => B.FGt
+            else => B.FGe
+        }, 0, 0, 0)
+        return r
+    }
+    if eq and a.t == b.t and (a.t == Y_BOOL or is_simple(a.t)) {
+        emit(if op == T.Eq { B.Eq } else { B.Ne }, 0, 7, 0)
+        return r
+    }
+    if eq and is_bytes(a.t) and is_bytes(b.t) {
+        count_steps(clamp(min(a.hi, b.hi)), nds[n].at, 4)
+        emit(B.StrEq, 0, 0, 0)
+        if op == T.Ne { emit(B.Not, 0, 0, 0) }
+        return r
+    }
+    if not failed {
+        var m: Text = zero
+        text_str(mut m, "cannot compare ")
+        type_text(mut m, a.t)
+        text_str(mut m, " and ")
+        type_text(mut m, b.t)
+        node_error(110, n, m, if is_float(a.t) or is_float(b.t) { "convert with f64(x) or int(x)" } else { "" })
+    }
+    return r
+}
+fn lone(n: Nid) -> bool {                  // literal whose type depends on the other side
+    let k = nds[n].k
+    return k == K.Int or k == K.Float or k == K.None or k == K.Zero
+}
+fn type_of(n: Nid, deep: Deep) -> Tid decreases deep {     // without emitting anything
+    if deep == 0 { return Y_BAD }
+    let z = save_zone()
+    let was = failed
+    let fr = frame_n
+    let vn = var_n
+    let r0 = risk
+    let r1 = risks
+    quiet = clamp(quiet + 1)
+    risk = true
+    let old_z = risk_z
+    risk_z = zone_get()
+    kill_zone(risk_z)
+    let v = expr(n, 0, deep - 1)
+    risk_z = old_z
+    risk = r0
+    risks = r1
+    quiet = clamp(quiet - 1)
+    failed = was
+    frame_n = fr
+    leave(min(vn, var_n))
+    zone_copy(0, z)
+    ztop = clamp(z, 1..=ZONES)
+    return v.t
+}
+// Emits the branch: yes if true, no if false; tz and fz receive what is known in each case.
+fn cond(n: Nid, yes: u32, no: u32, tz: Zi, fz: Zi, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let k = nds[n].k
+    if k == K.Not {
+        cond(nds[n].a, no, yes, fz, tz, deep - 1)
+        return
+    }
+    if k == K.And or k == K.Or {
+        let both_ = k == K.And
+        let mid = new_lab()
+        let mz = zone_get()
+        let oz = zone_get()
+        kill_zone(mz)
+        kill_zone(oz)
+        let il = in_logic
+        in_logic = nds[nds[n].a].k == K.Cmp
+        if both_ { cond(nds[n].a, mid, no, mz, oz, deep - 1) } else { cond(nds[n].a, yes, mid, oz, mz, deep - 1) }
+        in_logic = false
+        place_lab(mid)
+        zone_copy(0, mz)
+        if zones[mz].dead {                // already decided: the rest is never evaluated, only its types are checked
+            zone_copy(0, oz)
+            if zones[oz].dead { zones[0].dead = false }
+            _ = type_of(nds[n].b, deep - 1)
+            check_names(nds[n].b)
+            emit(B.Trap, 1, 0, 0)
+            kill_zone(if both_ { tz } else { fz })
+            zone_copy(if both_ { fz } else { tz }, oz)
+        } else {
+            cond(nds[n].b, yes, no, tz, fz, deep - 1)
+            zone_join(if both_ { fz } else { tz }, oz)
+        }
+        in_logic = il
+        ztop = clamp(mz, 1..=ZONES)
+        return
+    }
+    if k == K.Bool {
+        zone_copy(tz, 0)
+        zone_copy(fz, 0)
+        kill_zone(if nds[n].flag { fz } else { tz })
+        jump(if nds[n].flag { yes } else { no })
+        return
+    }
+    if k == K.Cmp {
+        let sure = in_logic
+        in_logic = false
+        let r = compare(n, deep - 1)
+        jump_false(no)
+        jump(yes)
+        if r.ok {
+            let s = decided(nds[n].op, r.a, r.b)
+            let z = save_zone()
+            assume(negated(nds[n].op), r.a, r.b)
+            zone_copy(fz, 0)
+            zone_copy(0, z)
+            assume(nds[n].op, r.a, r.b)
+            zone_copy(tz, 0)
+            zone_copy(0, z)
+            ztop = clamp(z, 1..=ZONES)
+            if sure {                      // in `a or b`, an outcome already known makes b useless
+                if s == 1 { kill_zone(fz) }
+                if s == 0 { kill_zone(tz) }
+            }
+        } else {
+            zone_copy(tz, 0)
+            zone_copy(fz, 0)
+        }
+        return
+    }
+    let v = expr(n, Y_BOOL, deep - 1)
+    if v.t != Y_BOOL { mismatch(n, Y_BOOL, v.t, if is_int(v.t) { "compare explicitly: x != 0" } else { "" }) }
+    emit(B.Jz, 0, 0, no)
+    jump(yes)
+    zone_copy(tz, 0)
+    zone_copy(fz, 0)
+}
+// Code never reached: its names must still exist.
+fn check_names(b: Nid) {
+    for k in 1..=nd_n {
+        if nds[k].k == K.Name and nds[k].from >= nds[b].from and nds[k].to <= nds[b].to {
+            if gsym[nds[k].s].k == G.Nothing and find_var(nds[k].s) == LOCALS {
+                failed = false
+                unknown_name(k, nds[k].s, "unknown name")
+            }
+        }
+    }
+}
+var in_logic: bool = false
+fn logic_expr(n: Nid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    if nds[n].k == K.Not {
+        let v = expr(nds[n].a, Y_BOOL, deep - 1)
+        if v.t != Y_BOOL { mismatch(n, Y_BOOL, v.t, "") }
+        emit(B.Not, 0, 0, 0)
+        return val(Y_BOOL)
+    }
+    let a = new_lab()
+    let b = new_lab()
+    let end = new_lab()
+    let tz = zone_get()
+    let fz = zone_get()
+    kill_zone(tz)
+    kill_zone(fz)
+    cond(n, a, b, tz, fz, deep - 1)
+    place_lab(a)
+    emit(B.Push, 0, 1, 0)
+    jump(end)
+    place_lab(b)
+    emit(B.Push, 0, 0, 0)
+    place_lab(end)
+    zone_copy(0, tz)
+    zone_join(0, fz)
+    ztop = clamp(tz, 1..=ZONES)
+    return val(Y_BOOL)
+}
+
+// ---------------------------------------------------------------- exact arithmetic: the result is never truncated
+fn shift_rel(r: [3]Rel, d: i128) -> [3]Rel {
+    var o = r
+    for i in 0..3 {
+        let e = clamp(o[i].d, i128) + clamp(d, Whole)
+        if o[i].k < TERMS { if e > 0x3FFFFFFFFFFFFFF or e < -0x3FFFFFFFFFFFFFF { o[i].k = TERMS } else { o[i].d = clamp(e) } }
+    }
+    return o
+}
+fn add_rel(mut r: [3]Rel, q: Rel) {
+    if q.k >= TERMS { return }
+    for i in 0..3 { if r[i].k >= TERMS {
+        r[i] = q
+        return
+    } }
+}
+fn merge_rel(a: [3]Rel, b: [3]Rel) -> [3]Rel {
+    var o = a
+    for q in b { add_rel(mut o, q) }
+    return o
+}
+fn rels(v: Val, upper: bool) -> [3]Rel { return if not fresh(v) { no_rel() } else if upper { v.u } else { v.l } }
+fn bits_mask(a: i128) -> i128 {            // smallest 2^k - 1 >= a
+    var m: i128 = 0
+    for _ in 0..126 { if m < a { m = clamp(m * 2 + 1, Whole) } }
+    return m
+}
+// Interval and relations of a op b (both values were already consumed by the emitted instruction)
+fn arith_val(op: T, a: Val, b: Val, n: Nid) -> Val {
+    if not is_int(a.t) or not is_int(b.t) { return val(Y_BAD) }
+    let ra = tight(a)
+    let rb = tight(b)
+    let al = clamp(ra.lo, Whole)
+    let ah = clamp(ra.hi, Whole)
+    let bl = clamp(rb.lo, Whole)
+    let bh = clamp(rb.hi, Whole)
+    let fa = rels(a, true)
+    let ga = rels(a, false)
+    let fb = rels(b, true)
+    let gb = rels(b, false)
+    var r = int_val(0, 0)
+    match op {
+        T.Plus => {
+            r.lo = al + bl
+            r.hi = ah + bh
+            r.u = merge_rel(shift_rel(fa, bh), shift_rel(fb, ah))
+            r.l = merge_rel(shift_rel(ga, bl), shift_rel(gb, al))
+        }
+        T.Minus => {
+            var lo = al - bh
+            var hi = ah - bl
+            for p in fa { if p.k < TERMS { for q in gb { if q.k < TERMS {
+                let g = gap(0, p.k, q.k)
+                if g != INF { hi = min(hi, clamp(g, i128) + p.d - q.d) }
+            } } } }
+            for p in fb { if p.k < TERMS { for q in ga { if q.k < TERMS {
+                let g = gap(0, p.k, q.k)
+                if g != INF { lo = max(lo, -(clamp(g, i128) + p.d - q.d)) }
+            } } } }
+            if lo > hi {
+                lo = al - bh
+                hi = ah - bl
+            }
+            r.lo = lo
+            r.hi = hi
+            r.u = shift_rel(fa, -bl)
+            r.l = shift_rel(ga, -bh)
+        }
+        T.Star => {
+            let p = times(al, bl)
+            let q = times(al, bh)
+            let s = times(ah, bl)
+            let t = times(ah, bh)
+            r.lo = min(min(p, q), min(s, t))
+            r.hi = max(max(p, q), max(s, t))
+            if al >= 0 and bl >= 1 { r.l = ga }
+            if bl >= 0 and al >= 1 { r.l = merge_rel(r.l, gb) }
+        }
+        T.Shl => {
+            if bl < 0 or bh > 126 {
+                shift_error(n, bl, bh)
+                return r
+            }
+            r.lo = min(shift_left(al, clamp(bl)), shift_left(al, clamp(bh)))
+            r.hi = max(shift_left(ah, clamp(bl)), shift_left(ah, clamp(bh)))
+        }
+        T.Shr => {
+            if bl < 0 or bh > 127 {
+                shift_error(n, bl, bh)
+                return r
+            }
+            let s0 = clamp(bl, 0..=127)
+            let s1 = clamp(bh, 0..=127)
+            r.lo = min(al >> s0, al >> s1)
+            r.hi = max(ah >> s0, ah >> s1)
+            if al >= 0 { r.u = shift_rel(fa, if al >= 1 and bl >= 1 { -1 } else { 0 }) }
+        }
+        T.Amp, T.Pipe, T.Caret => {
+            let m = bits_mask(max(max(ah, bh), max(if al < 0 { -al - 1 } else { 0 }, if bl < 0 { -bl - 1 } else { 0 })))
+            if al >= 0 and bl >= 0 {
+                if op == T.Amp {
+                    r.hi = min(ah, bh)
+                    r.u = merge_rel(fa, fb)
+                } else {
+                    r.lo = if op == T.Pipe { max(al, bl) } else { 0 }
+                    r.hi = m
+                }
+            } else if op == T.Amp and (al >= 0 or bl >= 0) { r.hi = if al >= 0 { ah } else { bh } } else {
+                r.lo = clamp(-1 - clamp(m, Whole), i128)
+                r.hi = m
+            }
+        }
+        else => { }
+    }
+    if r.lo <= -0x40000000000000000000000000000000 or r.hi >= 0x40000000000000000000000000000000 {
+        if not failed {
+            var m: Text = zero
+            text_str(mut m, "the intermediate result may exceed 126 bits")
+            node_fix(200, n, m, "reduce the operands with clamp or wrap", Fix.No)
+        }
+    }
+    r.cst = a.cst and b.cst and r.lo == r.hi
+    return r
+}
+fn fold_int(v: i128) {                         // two constants: a single instruction
+    if code_n < 3 or last_lab + 2 >= code_n { return }
+    let p = code[code_n - 2].op
+    let q = code[code_n - 3].op
+    if (p == B.Push or p == B.PushN) and (q == B.Push or q == B.PushN) {
+        code_n -= 3
+        push_int(v)
+    }
+}
+fn shift_error(n: Nid, lo: i128, hi: i128) {
+    if failed { return }
+    var m: Text = zero
+    text_str(mut m, "shift by ")
+    range_text(mut m, lo, hi)
+    text_str(mut m, " bits")
+    node_error(204, n, m, "ensure 0..64: x >> (n & 63)")
+}
+fn div_val(op: T, a: Val, b0: Val, n: Nid) -> Val {
+    let ra = tight(a)
+    let rb = tight(b0)
+    let al = clamp(ra.lo, Half)
+    let ah = clamp(ra.hi, Half)
+    var bl = clamp(rb.lo, Half)
+    let bh = clamp(rb.hi, Half)
+    if ra.lo < -0x8000000000000000 or ra.hi > 0xFFFFFFFFFFFFFFFF or rb.lo < -0x8000000000000000 or rb.hi > 0xFFFFFFFFFFFFFFFF { say_error(200, n, "division on more than 64 bits", "reduce the operands first with clamp or wrap") }
+    var c: u32 = 0
+    let fa = rels(a, true)
+    let ga = rels(a, false)
+    let fb = rels(b0, true)
+    if bl <= 0 and bh >= 0 {
+        if bl == 0 and bh == 0 {
+            say_error(202, n, "division by zero", "")
+            return int_val(0, 0)
+        }
+        if not risk {
+            if not failed {
+                var m: Text = zero
+                text_str(mut m, "possible division by zero: the divisor is ")
+                range_text(mut m, bl, bh)
+                node_fix(202, n, m, "`a / b else value`, or `if b != 0 {{ ... }}`", Fix.ElseZero)
+            }
+        } else {
+            guard_fails()
+            c = risk_lab
+        }
+        if bl == 0 {
+            var z = int_val(0, 0)
+            z.cst = true
+            if c != 0 or risk { assume(T.Ne, b0, z) }
+            bl = 1
+        }
+    }
+    emit(if op == T.Slash { B.Div } else { B.Mod }, 0, width(a) & width(b0) & 7, c)
+    var r = int_val(0, 0)
+    // bounds: at the ends of the divisor, and at -1 / 1 if it changes sign
+    let tries: [4]i128 = [bl, bh, -1, 1]
+    if op == T.Slash {
+        var first = true
+        for d in tries {
+            if d == 0 or d < bl or d > bh { continue }
+            let p = floor_div(al, d)
+            let q = floor_div(ah, d)
+            if first {
+                r.lo = min(p, q)
+                r.hi = max(p, q)
+                first = false
+            } else {
+                r.lo = min(r.lo, min(p, q))
+                r.hi = max(r.hi, max(p, q))
+            }
+        }
+        if al >= 0 and bl >= 1 { r.u = shift_rel(fa, if al >= 1 and bl >= 2 { -1 } else { 0 }) }
+        if al == -0x8000000000000000 and bl <= -1 and bh >= -1 { say_error(200, n, "possible overflow in the division (minimum / -1)", "") }
+    } else {
+        r.lo = if bl > 0 { 0 } else { bl + 1 }
+        r.hi = if bh > 0 { bh - 1 } else { 0 }
+        if al >= 0 and bl > 0 {
+            r.hi = min(r.hi, ah)
+            r.u = merge_rel(shift_rel(fb, -1), fa)
+            if bl > ah {
+                r.lo = al
+                r.u = fa
+                r.l = ga
+            }
+        } else if bl > 0 { r.u = shift_rel(fb, -1) }
+    }
+    if a.cst and b0.cst and b0.lo != 0 {
+        r = int_val(0, 0)
+        r.lo = if op == T.Slash { floor_div(a.lo, b0.lo) } else { floor_mod(a.lo, b0.lo) }
+        r.hi = r.lo
+        r.cst = true
+        if quiet == 0 { fold_int(r.lo) }
+    }
+    return r
+}
+fn float_op(op: T) -> B {
+    return match op {
+        T.Plus => B.FAdd
+        T.Minus => B.FSub
+        T.Star => B.FMul
+        T.Slash => B.FDiv
+        else => B.Nop
+    }
+}
+fn int_op(op: T) -> B {
+    return match op {
+        T.Plus => B.Add
+        T.Minus => B.Sub
+        T.Star => B.Mul
+        T.Shl => B.Shl
+        T.Shr => B.Shr
+        T.Amp => B.And
+        T.Pipe => B.Or
+        T.Caret => B.Xor
+        T.Slash => B.Div
+        else => B.Mod
+    }
+}
+// Emits `a op b` (a and b are on the stack) and describes the result
+fn combine(op: T, a: Val, b: Val, n: Nid) -> Val {
+    if a.t == Y_BAD or b.t == Y_BAD {
+        failed = true
+        return val(Y_BAD)
+    }
+    if a.t == Y_NEVER { return a }
+    if b.t == Y_NEVER { return b }
+    if is_float(a.t) or is_float(b.t) {
+        if a.t != b.t or float_op(op) == B.Nop {
+            op_error(op, a.t, b.t, n, "convert explicitly: f64(x) or f32(x)")
+            return val(Y_BAD)
+        }
+        emit(float_op(op), 0, 0, 0)
+        if a.t == Y_F32 { emit(B.F32, 0, 0, 0) }
+        return val(a.t)
+    }
+    if a.t == Y_BOOL and b.t == Y_BOOL and (op == T.Amp or op == T.Pipe or op == T.Caret) {
+        emit(int_op(op), 0, 7 | 16, 0)
+        return val(Y_BOOL)
+    }
+    if not is_int(a.t) or not is_int(b.t) {
+        op_error(op, a.t, b.t, n, "")
+        return val(Y_BAD)
+    }
+    if op == T.Slash or op == T.Percent { return div_val(op, a, b, n) }
+    emit(int_op(op), 0, 0, 0)
+    let r = arith_val(op, a, b, n)
+    mark_all(a, b, r)
+    if r.cst and quiet == 0 { fold_int(r.lo) }
+    return r
+}
+fn op_error(op: T, a: Tid, b: Tid, n: Nid, help: []u8) {
+    if failed { return }
+    var m: Text = zero
+    text_str(mut m, "operation not possible between ")
+    type_text(mut m, a)
+    text_str(mut m, " and ")
+    type_text(mut m, b)
+    node_error(110, n, m, help)
+    _ = op
+}
+fn bin_expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let op = nds[n].op
+    let x = nds[n].a
+    let y = nds[n].b
+    var fw: Tid = if is_float(want) { want } else { 0 }
+    // middle (x + y) / 2: stays between x and y, which the interval alone does not say
+    if op == T.Slash and nds[y].k == K.Int and nds[x].k == K.Bin and nds[x].op == T.Plus {
+        if (nums[nds[y].v] else 0) == 2 {
+            let p = expr(nds[x].a, 0, deep - 1)
+            let q = expr(nds[x].b, 0, deep - 1)
+            let s = combine(T.Plus, p, q, x)
+            let two = const_val(2)
+            var m = combine(op, s, two, n)
+            if is_int(p.t) and is_int(q.t) and is_int(m.t) {
+                if below(p, q, 0) { m = between(m, p, q) } else if below(q, p, 0) { m = between(m, q, p) }
+            }
+            return m
+        }
+    }
+    if fw == 0 and (lone(x) or lone(y)) {
+        let t = type_of(if lone(x) { y } else { x }, deep - 1)
+        if is_float(t) { fw = t }
+    }
+    let a = expr(x, fw, deep - 1)
+    let b = expr(y, if is_float(a.t) { a.t } else { fw }, deep - 1)
+    return combine(op, a, b, n)
+}
+fn between(m: Val, p: Val, q: Val) -> Val {
+    var r = m
+    let strict = below(p, q, -1)
+    r.l = merge_rel(rels(p, false), r.l)
+    r.u = merge_rel(shift_rel(rels(q, true), if strict { -1 } else { 0 }), r.u)
+    r.lo = max(r.lo, tight(p).lo)
+    r.hi = min(r.hi, clamp(tight(q).hi, Whole) - (if strict { 1 } else { 0 }))
+    return r
+}
+// Arithmetic modulo 2^64, exact for + - * & | ^ <<: used by wrap(...)
+fn wrap_expr(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let k = nds[n].k
+    if k == K.Bin {
+        let op = nds[n].op
+        if op == T.Plus or op == T.Minus or op == T.Star or op == T.Amp or op == T.Pipe or op == T.Caret {
+            wrap_expr(nds[n].a, deep - 1)
+            wrap_expr(nds[n].b, deep - 1)
+            emit(if op == T.Star { B.MulW } else { int_op(op) }, 0, 0, 0)
+            emit(B.WrapU, 64, 0, 0)
+            return
+        }
+        if op == T.Shl {
+            wrap_expr(nds[n].a, deep - 1)
+            let b = expr(nds[n].b, 0, deep - 1)
+            let r = tight(b)
+            if not is_int(b.t) or r.lo < 0 or r.hi > 63 { shift_error(n, r.lo, r.hi) }
+            emit(B.Shl, 0, 0, 0)
+            emit(B.WrapU, 64, 0, 0)
+            return
+        }
+    }
+    let v = expr(n, 0, deep - 1)
+    if not is_int(v.t) { mismatch(n, Y_INT, v.t, "") }
+    if v.lo < 0 or v.hi > 0xFFFFFFFFFFFFFFFF { emit(B.WrapU, 64, 0, 0) }
+}
+fn minmax(least: bool, a: Val, b: Val) -> Val {
+    let ra = tight(a)
+    let rb = tight(b)
+    var r = int_val(if least { min(ra.lo, rb.lo) } else { max(ra.lo, rb.lo) }, if least { min(ra.hi, rb.hi) } else { max(ra.hi, rb.hi) })
+    emit(if least { B.Min } else { B.Max }, 0, width(a) & width(b) & 7 | width(r) & 16, 0)
+    // a temporary quantity: it equals a in one case, b in the other; the union of the two states keeps what is common
+    let k = new_term(0x40000000 | next_id() & 0x3FFFFFFF, zero, 0, -0x20000000000000000000000000000000, 0x20000000000000000000000000000000)
+    if k >= TERMS {
+        if least { r.u = merge_rel(rels(a, true), rels(b, true)) } else { r.l = merge_rel(rels(a, false), rels(b, false)) }
+        return r
+    }
+    let z = save_zone()
+    if least { less(a, b, 0) } else { less(b, a, 0) }
+    learn(k, a)
+    let z1 = save_zone()
+    zone_copy(0, z)
+    if least { less(b, a, 0) } else { less(a, b, 0) }
+    learn(k, b)
+    zone_join(0, z1)
+    // the previous state is kept, enriched with what concerns k
+    for j in 0..term_hi { if j != k {
+        let up = zones[0].d[k][j]
+        let down = zones[0].d[j][k]
+        zones[z].d[k][j] = up
+        zones[z].d[j][k] = down
+    } }
+    zone_copy(0, z)
+    ztop = clamp(z, 1..=ZONES)
+    r.u[0] = Rel(k: k, d: 0)
+    r.l[0] = Rel(k: k, d: 0)
+    return r
+}
+// Frees temporary quantities, at the end of a statement
+fn drop_temps() {
+    if in_expr { return }
+    var any = false
+    for k in 1..term_hi { if terms[k].used and terms[k].owner >= 0x40000000 and terms[k].owner < 0x80000000 {
+        free_term(k)
+        any = true
+    } }
+    if any { epoch = wrap(epoch + 1) }
+}
+var in_expr: bool = false                    // an enclosing expression is in progress: free nothing
+
+// ---------------------------------------------------------------- `else`, if, match
+fn branch_value(b: Nid, want: Tid, value: bool, deep: Deep) -> Val decreases deep {     // value of a block: its last expression
+    if deep == 0 { return val(Y_BAD) }
+    if not value {
+        block(b, deep - 1)
+        return val(if zones[0].dead { Y_NEVER } else { Y_VOID })
+    }
+    var last = nds[b].a
+    let mark = var_n
+    let was = in_expr
+    in_expr = true
+    while last != 0 {
+        if nds[last].next == 0 { break }
+        statement(last, deep - 1)
+        last = nds[last].next
+    }
+    if last == 0 {
+        say_error(110, b, "this branch must give a value", "")
+        return val(Y_BAD)
+    }
+    let k = nds[last].k
+    var v = val(Y_BAD)
+    if k == K.Do or k == K.If or k == K.Match {
+        if zones[0].dead { say_error(402, last, "code never reached", "") }
+        v = expr(if k == K.Do { nds[last].a } else { last }, want, deep - 1)
+    } else {
+        statement(last, deep - 1)
+        if zones[0].dead { v = val(Y_NEVER) } else { say_error(110, b, "this branch must give a value", "") }
+    }
+    in_expr = was
+    if zones[0].dead { v.t = Y_NEVER }
+    pending_mark = mark
+    return v
+}
+var pending_mark: 0..=LOCALS = 0
+// Gathers the values of several branches into one cell or area of the frame
+struct Merge { t: Tid, off: Cells, k: Tm, z: Zi, lo: i128, hi: i128, any: bool, cst: bool }
+fn merge_start(value: bool) -> Merge {
+    let z = zone_get()
+    kill_zone(z)
+    let k = if value { new_term(0x40000000 | next_id() & 0x3FFFFFFF, zero, 0, -0x20000000000000000000000000000000, 0x20000000000000000000000000000000) } else { TERMS }
+    return Merge(t: 0, off: 0, k: k, z: z, lo: 0, hi: 0, any: false, cst: false)
+}
+fn merge_add(mut m: Merge, v0: Val, want: Tid, value: bool, n: Nid) {
+    var v = v0
+    if zones[0].dead or v.t == Y_NEVER {
+        if value { leave(min(pending_mark, var_n)) }
+        return
+    }
+    if value and v.t != Y_BAD {
+        if tys[want].k == Ty.Opt and v.t != want {     // T -> ?T
+            v = coerce(v, tys[want].el, n)
+            let off = new_cells(size_of(want, DEEP))
+            settle(off, tys[want].el)
+            emit(B.Push, 0, 1, 0)
+            emit(B.StF, clamp(off + size_of(want, DEEP) - 1), 0, 0)
+            emit(B.Lea, clamp(off), 0, 0)
+            v = val(want)
+        }
+        if tys[v.t].k == Ty.Slice and m.t != 0 { say_error(303, n, "a slice cannot depend on a choice between two branches", "call the function in each branch") }
+        if not m.any {
+            m.t = if is_int(v.t) { Y_INT } else { v.t }
+            if is_agg(v.t) { m.off = new_cells(size_of(v.t, DEEP)) }
+        } else if m.t != v.t and not (m.t == Y_INT and is_int(v.t)) { if m.t == Y_VOID { m.t = v.t } else { mismatch(n, m.t, v.t, "the branches must give the same type") } }
+        if is_agg(m.t) {
+            emit(B.Lea, clamp(m.off), 0, 0)
+            emit(B.Copy, clamp(tys[m.t].size), 1, 0)
+        }
+        if is_int(v.t) {
+            let r = tight(v)
+            m.lo = if m.any { min(m.lo, r.lo) } else { r.lo }
+            m.hi = if m.any { max(m.hi, r.hi) } else { r.hi }
+            if m.k < TERMS {
+                var q = v
+                q.lo = r.lo
+                q.hi = r.hi
+                learn(m.k, q)
+            }
+        }
+    }
+    m.any = true
+    if value { leave(min(pending_mark, var_n)) }
+    zone_join(m.z, 0)
+}
+fn merge_end(m: Merge, value: bool) -> Val {
+    zone_copy(0, m.z)
+    ztop = clamp(m.z, 1..=ZONES)
+    if zones[0].dead { return val(Y_NEVER) }
+    if not value { return val(Y_VOID) }
+    if is_agg(m.t) { emit(B.Lea, clamp(m.off), 0, 0) }
+    var v = val(m.t)
+    if m.t == Y_INT {
+        v.lo = m.lo
+        v.hi = m.hi
+        if m.k < TERMS {
+            v.u[0] = Rel(k: m.k, d: 0)
+            v.l[0] = Rel(k: m.k, d: 0)
+        }
+    }
+    if m.t == Y_STR { v.hi = MAXCELL }
+    return v
+}
+fn else_expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let fail_lab = new_lab()
+    let end = new_lab()
+    let slot = new_cells(1)
+    emit(B.Mark, clamp(slot), 0, 0)
+    var m = merge_start(true)
+    let fz = zone_get()
+    kill_zone(fz)
+    let r0 = risk
+    let l0 = risk_lab
+    let z0 = risk_z
+    let c0 = risks
+    risk = true
+    risk_lab = fail_lab
+    risk_z = fz
+    risks = 0
+    var v = unwrap(expr(nds[n].a, want, deep - 1))
+    let hits_ = risks
+    risk = r0
+    risk_lab = l0
+    risk_z = z0
+    risks = c0
+    if hits_ == 0 and v.t != Y_BAD and not failed { useless_else(n) }
+    let t = v.t
+    pending_mark = var_n
+    merge_add(mut m, v, want, true, n)
+    jump(end)
+    place_lab(fail_lab)
+    emit(B.Cut, clamp(slot), 0, 0)
+    if hits_ > 0 {
+        zone_copy(0, fz)
+        let h = nds[n].b
+        v = branch_value(h, if want != 0 { want } else { t }, ends_with_value(h), deep - 1)
+        if v.t == Y_VOID and t != Y_VOID { say_error(110, n, "the else block must give a value or leave (return, break, continue)", "") }
+        if v.t != Y_VOID or t == Y_VOID { merge_add(mut m, v, want, true, h) }
+    }
+    place_lab(end)
+    return merge_end(m, true)
+}
+fn ends_with_value(b: Nid) -> bool {
+    var s = nds[b].a
+    while s != 0 {
+        if nds[s].next == 0 { return nds[s].k == K.Do }
+        s = nds[s].next
+    }
+    return false
+}
+fn useless_else(n: Nid) {
+    if quiet > 0 or diag_n >= DIAGS { return }
+    let h = nds[n].b
+    let from = nds[nds[n].a].to
+    diags[diag_n] = zero
+    diags[diag_n].code = 211
+    diags[diag_n].warn = true
+    diags[diag_n].at = from
+    diags[diag_n].end = max(from, nds[h].to)
+    text_str(mut diags[diag_n].msg, "this `else` is useless: it is already proven safe")
+    diags[diag_n].fix = Fix.Drop
+    diag_n += 1
+}
+fn unwrap(v: Val) -> Val {
+    if tys[v.t].k != Ty.Opt { return v }
+    let el = tys[v.t].el
+    if risk { guard_fails() }
+    emit(B.Unwrap, clamp(tys[v.t].size - 1), 0, risk_lab)
+    var p = frame_place(el, 0)
+    p.w = Where.Stack
+    return load(p)
+}
+fn if_expr(n: Nid, want: Tid, value: bool, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    if value and nds[n].c == 0 {
+        say_error(110, n, "an if used as a value needs an else", "")
+        return val(Y_BAD)
+    }
+    let other = new_lab()
+    let end = new_lab()
+    var m = merge_start(value)
+    let fz = zone_get()
+    kill_zone(fz)
+    if nds[n].s != 0 {                     // if let x = e
+        let slot = new_cells(1)
+        emit(B.Mark, clamp(slot), 0, 0)
+        let r0 = risk
+        let l0 = risk_lab
+        let z0 = risk_z
+        let c0 = risks
+        risk = true
+        risk_lab = other
+        risk_z = fz
+        risks = 0
+        let v = unwrap(expr(nds[n].a, 0, deep - 1))
+        if risks == 0 and not failed and v.t != Y_BAD { warn_if_let(n) }
+        risk = r0
+        risk_lab = l0
+        risk_z = z0
+        risks = c0
+        let mark = var_n
+        bind(nds[n].s, v, n, false)
+        let x = branch_value(nds[n].b, want, value, deep - 1)
+        pending_mark = mark
+        merge_add(mut m, x, want, value, nds[n].b)
+        if not value { leave(min(mark, var_n)) }
+        jump(end)
+        place_lab(other)
+        emit(B.Cut, clamp(slot), 0, 0)
+    } else {
+        let yes = new_lab()
+        let tz = zone_get()
+        kill_zone(tz)
+        cond(nds[n].a, yes, other, tz, fz, deep - 1)
+        place_lab(yes)
+        let never_ = zones[tz].dead
+        zone_copy(0, if never_ { fz } else { tz })
+        zones[0].dead = false
+        let x = branch_value(nds[n].b, want, value, deep - 1)
+        if never_ { kill_zone(0) }
+        merge_add(mut m, x, want, value, nds[n].b)
+        jump(end)
+        place_lab(other)
+    }
+    let gone_ = zones[fz].dead
+    zone_copy(0, fz)
+    if not gone_ {
+        if nds[n].c != 0 {
+            let y = branch_value(nds[n].c, want, value, deep - 1)
+            merge_add(mut m, y, want, value, nds[n].c)
+        } else { merge_add(mut m, val(Y_VOID), 0, false, n) }
+    }
+    place_lab(end)
+    return merge_end(m, value)
+}
+fn warn_if_let(n: Nid) {
+    if quiet > 0 or diag_n >= DIAGS { return }
+    diags[diag_n] = zero
+    diags[diag_n].code = 211
+    diags[diag_n].warn = true
+    diags[diag_n].at = nds[n].at
+    diags[diag_n].end = nds[nds[n].a].to
+    text_str(mut diags[diag_n].msg, "this `if let` always succeeds: a plain assignment is enough")
+    diag_n += 1
+}
+// Gives a name to the value on top of the stack
+fn bind(s: Sym, v: Val, n: Nid, changes: bool) {
+    let t = if v.t == Y_INT { Y_I64 } else { v.t }
+    let off = new_cells(size_of(t, DEEP))
+    settle(off, t)
+    let r = tight(v)
+    var vt = t
+    if is_int(v.t) { vt = if v.t != Y_INT { v.t } else { int_type(r.lo, r.hi) } }
+    let i = declare(s, vt, r.lo, r.hi, How.Cell, off, changes, n)
+    if i < LOCALS and is_int(v.t) {
+        let k = new_term(vars[i].id, zero, 0, tys[vt].lo, tys[vt].hi)
+        learn(k, v)
+    }
+}
+struct Arm_ { lo: i64, hi: i64 }
+fn match_expr(n: Nid, want: Tid, value: bool, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let v = expr(nds[n].a, 0, deep - 1)
+    let t = v.t
+    let k = tys[t].k
+    if t == Y_BAD or t == Y_NEVER {
+        failed = true
+        return val(Y_BAD)
+    }
+    if is_agg(t) and k != Ty.Enum or is_float(t) or k == Ty.Slice and t != Y_BYTES or t == Y_VOID {
+        var m: Text = zero
+        text_str(mut m, "cannot match on ")
+        type_text(mut m, t)
+        node_error(110, n, m, "")
+        return val(Y_BAD)
+    }
+    // the value is kept in the frame
+    let two = is_bytes(t)
+    let slot = new_cells(if two { 2 } else { 1 })
+    emit(if two { B.Lea } else { B.StF }, clamp(slot), if two { 0 } else { type_width(t) }, 0)
+    if two { emit(B.St2, 0, 0, 0) }
+    let e0 = save_zone()
+    let end = new_lab()
+    var m = merge_start(value)
+    var done_: [300]bool = zero            // variants already seen
+    var ranges: [64]Arm_ = zero
+    var range_n: 0..=64 = 0
+    var closed = false
+    var arm = nds[n].b
+    while arm != 0 {
+        if closed { say_error(402, arm, "branch never reached", "") }
+        let yes = new_lab()
+        let next_ = new_lab()
+        zone_copy(0, e0)
+        let mark = var_n
+        var binds: Nid = 0
+        var member: 0..=2000 = 2000
+        let single = nds[nds[arm].a].next == 0
+        if nds[arm].a == 0 { closed = true } else {
+            var p = nds[arm].a
+            while p != 0 {
+                let pk = nds[p].k
+                if k == Ty.Enum {
+                    if pk != K.PVar or enum_sym(t) != nds[p].s {
+                        var q: Text = zero
+                        text_str(mut q, "pattern ")
+                        type_text(mut q, t)
+                        text_str(mut q, ".… expected")
+                        node_error(110, p, q, "")
+                        return val(Y_BAD)
+                    }
+                    let i = find_member(t, clamp(nds[p].v))
+                    if i >= 2000 {
+                        name_error(100, p, "unknown variant `", clamp(nds[p].v), "`", "")
+                        return val(Y_BAD)
+                    }
+                    let rank = i - recs[rec_of(t)].first
+                    if 0 <= rank < 300 {
+                        if done_[rank] { name_error(402, p, "`", clamp(nds[p].v), "` is already handled", "") }
+                        done_[rank] = true
+                    }
+                    emit(B.LdF, clamp(slot), 23, 0)
+                    if is_agg(t) { emit(B.Ld, 0, 23, 0) }
+                    emit(B.Push, 0, rank, 0)
+                    emit(B.Eq, 0, 7, 0)
+                    if nds[p].flag {
+                        if not single { say_error(110, p, "a pattern with data must stand alone", "") }
+                        binds = nds[p].a
+                        member = i
+                        var c: 0..=300 = 0
+                        var b = binds
+                        while b != 0 {
+                            c = clamp(c + 1)
+                            b = nds[b].next
+                        }
+                        if c != membs[i].count { count_error(p, c, membs[i].count) }
+                    }
+                } else if two {
+                    if pk != K.PText {
+                        say_error(110, p, "text pattern expected", "")
+                        return val(Y_BAD)
+                    }
+                    emit(B.Lea, clamp(slot), 0, 0)
+                    emit(B.Ld2, 0, 0, 0)
+                    let lit = text_value(nds[p].v)
+                    count_steps(clamp(lit.hi), nds[p].at, 4)
+                    emit(B.StrEq, 0, 0, 0)
+                } else if is_int(t) {
+                    if pk != K.PInt {
+                        say_error(110, p, "integer pattern expected", "")
+                        return val(Y_BAD)
+                    }
+                    let lo = clamp(const_int(nds[p].a, deep - 1) else 0, Whole)
+                    var hi = lo
+                    if nds[p].b != 0 { hi = clamp(clamp(const_int(nds[p].b, deep - 1) else 0, Whole) - (if nds[p].flag { 0 } else { 1 })) }
+                    if range_n < 64 {
+                        ranges[range_n] = Arm_(lo: clamp(lo), hi: clamp(hi))
+                        range_n += 1
+                    }
+                    emit(if v.lo < 0 { B.LdFs } else { B.LdF }, clamp(slot), width(v), 0)
+                    push_int(lo)
+                    emit(if lo == hi { B.Eq } else { B.Ge }, 0, width(v) & 7, 0)
+                    if lo != hi {
+                        emit(if v.lo < 0 { B.LdFs } else { B.LdF }, clamp(slot), width(v), 0)
+                        push_int(hi)
+                        emit(B.Le, 0, width(v) & 7, 0)
+                        emit(B.And, 0, 7 | 16, 0)
+                    }
+                    if single {
+                        var a = int_val(lo, hi)
+                        a.hi = lo
+                        assume(T.Ge, v, a)
+                        a.lo = hi
+                        a.hi = hi
+                        assume(T.Le, v, a)
+                    }
+                } else {
+                    if pk != K.PInt or nds[nds[p].a].k != K.Bool {
+                        say_error(110, p, "pattern true or false expected", "")
+                        return val(Y_BAD)
+                    }
+                    let b = nds[nds[p].a].flag
+                    done_[if b { 1 } else { 0 }] = true
+                    emit(B.LdF, clamp(slot), 23, 0)
+                    if not b { emit(B.Not, 0, 0, 0) }
+                }
+                if nds[p].next == 0 {
+                    jump_false(next_)
+                    jump(yes)
+                } else { emit(B.Jnz, 0, 0, yes) }
+                p = nds[p].next
+            }
+        }
+        place_lab(yes)
+        if binds != 0 and member < 2000 {
+            var b = binds
+            var i = membs[member].first
+            while b != 0 and i < 2000 {
+                if nds[b].s != S_ANY {
+                    let ft = membs[i].t
+                    emit(B.LdF, clamp(slot), 0, 0)
+                    var q = frame_place(ft, membs[i].off)
+                    q.w = Where.Stack
+                    var x = load(q)
+                    bind(nds[b].s, x, b, false)
+                    x.cst = false
+                }
+                i = clamp(i + 1)
+                b = nds[b].next
+            }
+        }
+        let x = branch_value(nds[arm].b, want, value, deep - 1)
+        pending_mark = mark
+        merge_add(mut m, x, want, value, nds[arm].b)
+        if not value { leave(min(mark, var_n)) }
+        if var_n > mark { leave(mark) }
+        jump(end)
+        place_lab(next_)
+        arm = nds[arm].next
+    }
+    zone_copy(0, e0)
+    if not closed { check_complete(n, t, v, done_, ranges, range_n) }
+    emit(B.Trap, 2, 0, 0)
+    place_lab(end)
+    let out = merge_end(m, value)
+    ztop = clamp(e0, 1..=ZONES)
+    return out
+}
+fn enum_sym(t: Tid) -> Sym { return recs[rec_of(t)].s }
+fn check_complete(n: Nid, t: Tid, v: Val, done_: [300]bool, ranges: [64]Arm_, range_n: 0..=64) {
+    if failed { return }
+    var m: Text = zero
+    text_str(mut m, "incomplete match: ")
+    var miss = false
+    if tys[t].k == Ty.Enum {
+        let r = rec_of(t)
+        for i in 0..recs[r].count { if i < 300 { if not done_[i] {
+            if miss { text_str(mut m, ", ") }
+            sym_text(mut m, membs[min(recs[r].first + i, 1999)].s)
+            miss = true
+        } } }
+    } else if t == Y_BOOL {
+        for i in 0..2 { if not done_[i] {
+            text_str(mut m, if i == 1 { "true " } else { "false " })
+            miss = true
+        } }
+    } else if is_int(t) {
+        var pos = clamp(tight(v).lo, Whole)
+        for _ in 0..range_n { for r in ranges[0..range_n] { if r.lo <= pos and pos <= r.hi { pos = clamp(clamp(r.hi, Whole) + 1, Whole) } } }
+        if pos <= tight(v).hi {
+            big_text(mut m, pos)
+            miss = true
+        }
+    } else {
+        text_str(mut m, "else")
+        miss = true
+    }
+    text_str(mut m, " not handled")
+    if miss { node_error(410, n, m, "add the missing cases, or else => ...") }
+}
+
+// ---------------------------------------------------------------- instructions
+fn block(b: Nid, deep: Deep) decreases deep {
+    if deep == 0 {
+        say_error(10, b, "code nested too deep", "")
+        return
+    }
+    let mark = var_n
+    var s = nds[b].a
+    while s != 0 {
+        if zones[0].dead {
+            failed = false
+            say_error(402, s, "code never reached", "")
+            failed = false
+            break
+        }
+        statement(s, deep - 1)
+        s = nds[s].next
+    }
+    leave(min(mark, var_n))
+}
+fn pop_value(v: Val) {
+    if v.t == Y_VOID or v.t == Y_NEVER or v.t == Y_BAD { return }
+    emit(B.Pop, if v.t == Y_STR or tys[v.t].k == Ty.Slice { 2 } else { 1 }, 0, 0)
+}
+fn statement(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    failed = false
+    tidy()
+    let k = nds[n].k
+    if quiet == 0 and k != K.Block { emit(B.Line, nds[n].at, 0, 0) }
+    match k {
+        K.Block => block(n, deep - 1)
+        K.Let => let_stmt(n, deep - 1)
+        K.Assign => assign_stmt(n, deep - 1)
+        K.Do => {
+            let e = nds[n].a
+            let v = expr(e, 0, deep - 1)
+            let ek = nds[e].k
+            if v.t != Y_VOID and v.t != Y_NEVER and v.t != Y_BAD and ek != K.If and ek != K.Match and ek != K.Else {
+                if not failed {
+                    var m: Text = zero
+                    text_str(mut m, "result of type ")
+                    type_text(mut m, v.t)
+                    text_str(mut m, " ignored")
+                    node_fix(120, n, m, "write `_ = ...` to ignore it on purpose", Fix.Ignore)
+                }
+            }
+            pop_value(v)
+        }
+        K.If => _ = if_expr(n, 0, false, deep - 1)
+        K.Match => _ = match_expr(n, 0, false, deep - 1)
+        K.While => while_stmt(n, deep - 1)
+        K.For => for_stmt(n, deep - 1)
+        K.Return => return_stmt(n, deep - 1)
+        K.Break, K.Continue => {
+            if loop_n == 0 { say_error(10, n, "break and continue belong in a loop", "") } else {
+                let l = loops[loop_n - 1]
+                emit(B.Cut, clamp(l.mark), 0, 0)
+                zone_join(if k == K.Break { l.bz } else { l.cz }, 0)
+                jump(if k == K.Break { l.brk } else { l.nxt })
+                kill_zone(0)
+            }
+        }
+        K.Prove => {
+            let tz = zone_get()
+            let fz = zone_get()
+            kill_zone(tz)
+            kill_zone(fz)
+            let z = save_zone()
+            quiet = clamp(quiet + 1)
+            let ok = proven(nds[n].a, tz, fz, deep - 1)
+            quiet = clamp(quiet - 1)
+            zone_copy(0, z)
+            ztop = clamp(tz, 1..=ZONES)
+            if failed {                    // error in the property itself: show it
+                failed = false
+                _ = proven(nds[n].a, tz, fz, deep - 1)
+                zone_copy(0, z)
+            }
+            if not ok and not failed { say_error(210, n, "property not proven", "add the missing condition with if, or use a more precise type") }
+        }
+        else => say_error(10, n, "statement expected", "")
+    }
+    if failed and k == K.Let and find_var(nds[n].s) >= LOCALS and var_n < LOCALS and nds[n].s != S_ANY {
+        vars[var_n] = Var_(s: nds[n].s, t: Y_BAD, lo: 0, hi: 0, how: How.Cell, off: 0, changes: true, id: next_id(), bad: true, at: nds[n].at)
+        var_n += 1
+    }
+    failed = false
+    drop_temps()
+}
+fn proven(n: Nid, tz: Zi, fz: Zi, deep: Deep) -> bool decreases deep {
+    if deep == 0 { return false }
+    if nds[n].k == K.And { return proven(nds[n].a, tz, fz, deep - 1) and proven(nds[n].b, tz, fz, deep - 1) }
+    if nds[n].k == K.Cmp {
+        let r = compare(n, deep - 1)
+        return r.ok and decided(nds[n].op, r.a, r.b) == 1
+    }
+    return false
+}
+fn let_stmt(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let s = nds[n].s
+    let e = nds[n].b
+    var t: Tid = 0
+    if nds[n].a != 0 {
+        t = rtype(nds[n].a, deep - 1)
+        if t == Y_BAD {
+            failed = true
+            return
+        }
+        if tys[t].k == Ty.Slice {
+            say_error(303, n, "a slice cannot be kept in a variable", "pass the slice directly as a function argument")
+            return
+        }
+    }
+    let ek = nds[e].k
+    if t == 0 and (ek == K.Zero or ek == K.None) {
+        name_error(110, n, "the type of `", s, "` cannot be inferred", "write it: var x: T = ...")
+        return
+    }
+    if t == 0 { t = is_ctor(e) }
+    if t != 0 {
+        let off = new_cells(size_of(t, DEEP))
+        if is_agg(t) {
+            into(e, off, t, deep - 1)
+            _ = declare(s, t, 0, 0, How.Cell, off, nds[n].flag, n)
+            return
+        }
+        let v = expr_as(e, t, deep - 1)
+        settle(off, t)
+        if failed { return }
+        let i = declare(s, t, 0, 0, How.Cell, off, nds[n].flag, n)
+        if i < LOCALS and is_int(t) and is_int(v.t) { learn(new_term(vars[i].id, zero, 0, tys[t].lo, tys[t].hi), v) }
+        return
+    }
+    var v = expr(e, 0, deep - 1)
+    if v.t == Y_VOID or v.t == Y_NEVER {
+        if v.t == Y_VOID { say_error(110, n, "this expression returns no value", "") }
+        failed = true
+        return
+    }
+    if tys[v.t].k == Ty.Slice {
+        say_error(303, n, "a slice cannot be kept in a variable", "pass the slice directly as a function argument, or copy it into an array")
+        return
+    }
+    if v.t == Y_BAD or failed {
+        failed = true
+        return
+    }
+    if s == S_ANY {
+        pop_value(v)
+        return
+    }
+    if is_int(v.t) {                       // var: wide type; let: exact interval
+        let r = Span_(lo: v.lo, hi: v.hi)
+        if nds[n].flag { t = if r.lo >= 0 { if r.hi <= 0x7FFFFFFFFFFFFFFF { Y_NAT } else { Y_U64 } } else { Y_I64 } } else {
+            if r.lo < -0x8000000000000000 or r.hi > 0xFFFFFFFFFFFFFFFF or r.lo < 0 and r.hi > 0x7FFFFFFFFFFFFFFF { t = if r.lo < 0 { Y_I64 } else { Y_U64 } } else { t = int_type(r.lo, r.hi) }
+        }
+        v = coerce(v, t, e)
+        if failed { return }
+        let off = new_cells(1)
+        settle(off, t)
+        let i = declare(s, t, 0, 0, How.Cell, off, nds[n].flag, n)
+        if i < LOCALS { learn(new_term(vars[i].id, zero, 0, tys[t].lo, tys[t].hi), v) }
+        return
+    }
+    let off = new_cells(size_of(v.t, DEEP))
+    settle(off, v.t)
+    _ = declare(s, v.t, 0, 0, How.Cell, off, nds[n].flag, n)
+}
+fn assign_stmt(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let lv = nds[n].a
+    let e = nds[n].b
+    let op = nds[n].op
+    if nds[lv].k == K.Name and nds[lv].s == S_ANY {
+        if op != T.Eof { say_error(10, n, "`_` has no value", "") }
+        let v = expr(e, 0, deep - 1)
+        pop_value(v)
+        return
+    }
+    if not is_place(lv) or nds[lv].k == K.Slice {
+        if nds[lv].k == K.Name and gsym[nds[lv].s].k == G.Nothing { unknown_name(lv, nds[lv].s, "unknown name") } else if nds[lv].k == K.Name and gsym[nds[lv].s].k == G.Const { name_error(301, lv, "`", nds[lv].s, "` is a constant", "") } else { say_error(301, lv, "this expression cannot be modified", "") }
+        return
+    }
+    let root = find_var(root_var(lv))
+    if root < LOCALS { if not vars[root].changes and not vars[root].bad {
+        name_error(301, lv, "`", vars[root].s, "` cannot be modified", "declare with var, or mut as a parameter")
+        return
+    } }
+    let t = type_of_place(lv, deep - 1)
+    if t == Y_BAD {
+        _ = place(lv, true, deep - 1)
+        failed = true
+        return
+    }
+    if is_agg(t) {
+        if op != T.Eof {
+            say_error(110, n, "this operator does not apply to a set of values", "")
+            return
+        }
+        let v = expr_as(e, t, deep - 1)
+        if v.t == Y_NEVER or v.t == Y_BAD { return }
+        let p = place(lv, true, deep - 1)
+        need_address(p)
+        emit(B.Copy, clamp(tys[t].size), 1, 0)
+        if p.ok { forget(p.own, p.path, p.depth) }
+        return
+    }
+    var v = val(Y_BAD)
+    if op != T.Eof {
+        let p = place(lv, true, deep - 1)
+        let a = load(p)
+        let b = expr(e, if is_float(t) { t } else { 0 }, deep - 1)
+        v = coerce(combine(op, a, b, n), t, n)
+    } else { v = expr_as(e, t, deep - 1) }
+    if v.t == Y_NEVER { return }
+    if v.t == Y_BAD { failed = true }
+    let was = failed
+    let p = place(lv, true, deep - 1)
+    if not p.ok { return }
+    store(p)
+    if was or not is_int(t) {
+        forget(p.own, p.path, p.depth)
+        return
+    }
+    // the new value may depend on the old one: go through a temporary quantity
+    let k = place_term(p)
+    let tmp = new_term(0x40000000 | next_id() & 0x3FFFFFFF, zero, 0, tys[t].lo, tys[t].hi)
+    learn(tmp, v)
+    forget(p.own, p.path, p.depth)
+    if k < TERMS and tmp < TERMS { if terms[k].used {
+        zone_add(0, k, tmp, 0)
+        zone_add(0, tmp, k, 0)
+    } }
+}
+fn type_of_place(n: Nid, deep: Deep) -> Tid decreases deep {
+    if deep == 0 { return Y_BAD }
+    let k = nds[n].k
+    if k == K.Name {
+        let i = find_var(nds[n].s)
+        if i < LOCALS { return if vars[i].bad { Y_BAD } else { vars[i].t } }
+        let g = gsym[nds[n].s]
+        if g.k == G.Var and g.i < GLOBS { return globs[g.i].t }
+        if g.k == G.Const and const_is_var(g.i) and g.i < 600 { return globs[clamp(consts_[g.i].v.v, 0..GLOBS)].t }
+        return Y_BAD
+    }
+    let b = type_of_place(nds[n].a, deep - 1)
+    if k == K.Field and tys[b].k == Ty.Struct {
+        let m = find_member(b, nds[n].s)
+        return if m < 2000 { membs[m].t } else { Y_BAD }
+    }
+    if k == K.Index { return if b == Y_STR { Y_U8 } else if tys[b].k == Ty.Arr or tys[b].k == Ty.Slice { tys[b].el } else { Y_BAD } }
+    return Y_BAD
+}
+fn return_stmt(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let e = nds[n].a
+    if ret_t == Y_NEVER { say_error(401, n, "a never function does not return", "") }
+    if e == 0 {
+        if ret_t != Y_VOID and ret_t != Y_BAD {
+            var m: Text = zero
+            text_str(mut m, "value of type ")
+            type_text(mut m, ret_t)
+            text_str(mut m, " expected")
+            node_error(110, n, m, "")
+        }
+        emit(B.Ret, 0, 0, 0)
+    } else if ret_t == Y_VOID { say_error(110, n, "this function declares no return type", "add -> T after the parameters") } else {
+        let was = failed
+        _ = expr_as(e, ret_t, deep - 1)
+        _ = was
+        if is_agg(ret_t) { emit(B.RetAgg, clamp(tys[ret_t].size), 0, 0) } else { emit(B.Ret, if ret_t == Y_STR { 2 } else { 1 }, 0, 0) }
+    }
+    kill_zone(0)
+}
+
+// ---------------------------------------------------------------- loops: invariants by elimination (Houdini)
+fn enter_loop(brk: u32, nxt: u32, bz: Zi, cz: Zi, mark: Cells) {
+    kill_zone(bz)
+    kill_zone(cz)
+    if loop_n < 40 {
+        loops[loop_n] = Loop(brk: brk, nxt: nxt, bz: bz, cz: cz, mark: mark)
+        loop_n += 1
+    } else { full = true }
+}
+fn types_only(z: Zi) {
+    zero_zone(z)
+    for k in 1..term_hi { if terms[k].used { zone_type(z, k) } }
+}
+fn while_pass(n: Nid, from: Zi, out: Zi, bz: Zi, cz: Zi, mark: Cells, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    zone_copy(0, from)
+    let head = new_lab()
+    let yes = new_lab()
+    let end = new_lab()
+    place_lab(head)
+    enter_loop(end, head, bz, cz, mark)
+    let tz = zone_get()
+    kill_zone(tz)
+    kill_zone(out)
+    count_steps(NOEND, nds[n].at, 1)
+    let keep_ = times_
+    times_ = NOEND
+    cond(nds[n].a, yes, end, tz, out, deep - 1)
+    place_lab(yes)
+    zone_copy(0, tz)
+    let dead_ = zones[tz].dead
+    ztop = clamp(tz, 1..=ZONES)
+    if dead_ {                             // condition always false
+        quiet = clamp(quiet + 1)
+        zone_copy(0, from)
+        block(nds[n].b, deep - 1)
+        quiet = clamp(quiet - 1)
+        kill_zone(0)
+    } else { block(nds[n].b, deep - 1) }
+    jump(head)
+    times_ = keep_
+    zone_join(cz, 0)
+    place_lab(end)
+    loop_n = clamp(loop_n - 1)
+    zone_join(out, bz)
+}
+fn while_stmt(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let mark = new_cells(1)
+    emit(B.Mark, clamp(mark), 0, 0)
+    let base_ = zone_get()                 // first area reserved here
+    let cand = zone_get()
+    let seed = zone_get()
+    let out = zone_get()
+    let bz = zone_get()
+    let cz = zone_get()
+    zone_copy(cand, 0)
+    zone_copy(base_, 0)
+    kill_zone(seed)
+    kill_zone(out)
+    quiet = clamp(quiet + 1)
+    let was = failed
+    let fr = frame_n
+    cond(nds[n].a, 0, 0, seed, out, deep - 1)
+    drop_temps()
+    var stable = false
+    for turn in 0..8 {
+        if stable { break }
+        while_pass(n, cand, out, bz, cz, mark, deep - 1)
+        drop_temps()
+        stable = weaken_zone(cand, cz, seed, turn < 3)
+        frame_n = fr
+        failed = was
+    }
+    quiet = clamp(quiet - 1)
+    failed = was
+    frame_n = fr
+    if not stable { types_only(cand) }
+    while_pass(n, cand, out, bz, cz, mark, deep - 1)
+    zone_copy(0, out)
+    ztop = clamp(base_, 1..=ZONES)
+}
+struct ForInfo { t: Tid, lo: Val, hi: Val, c: Cells, h: Cells, a: Cells, g1: Tm, g2: Tm, step_: 1..=1000000, over: Tid, len: Cells, index: Sym, item: Sym, rev: bool, neg: bool }
+// counter and limit: bounds of everything the loop visits (the limit may exceed the last index)
+fn loop_width(q: ForInfo) -> 0..32 {
+    if q.neg { return 1 }
+    return if q.lo.lo >= 0 and q.hi.lo >= 0 and q.lo.hi <= 0x7FFFFFFF00000000 and q.hi.hi <= 0x7FFFFFFF00000000 { 19 } else { 2 | 16 }
+}
+fn for_pass(n: Nid, q: ForInfo, from: Zi, out: Zi, bz: Zi, cz: Zi, mark: Cells, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    zone_copy(0, from)
+    let head = new_lab()
+    let nxt = new_lab()
+    let end = new_lab()
+    place_lab(head)
+    let ld = if q.neg { B.LdFs } else { B.LdF }
+    emit(ld, clamp(q.c), type_width(q.t) | loop_width(q), 0)
+    emit(ld, clamp(q.h), type_width(q.t) | loop_width(q), 0)
+    if q.rev { emit(B.Gt, 0, loop_width(q), 0) } else { emit(B.Lt, 0, loop_width(q), 0) }
+    jump_false(end)
+    // turns: at most the proven distance between the two bounds
+    var turns = clamp(max(clamp(q.hi.hi, Whole) - clamp(q.lo.lo, Whole), 0), 0..=0x7FFFFFFFFFFFFFFF)
+    if q.g1 < TERMS and q.g2 < TERMS { turns = min(turns, max(zones[0].d[q.g2][q.g1], 0)) }
+    turns = clamp((turns + q.step_ - 1) / q.step_)
+    count_steps(turns, nds[n].at, 0)
+    let keep_ = times_
+    if quiet == 0 { costs[cur_inst].work = sat_add(costs[cur_inst].work, sat_mul(sat_mul(sat_add(turns, 1), 6), times_)) }      // the exit test, one more turn
+    times_ = sat_mul(times_, turns)
+    if q.rev { emit(B.Bump, clamp(q.c), -1, 0) }
+    enter_loop(end, nxt, bz, cz, mark)
+    zone_copy(out, 0)
+    let vm_ = var_n
+    if q.index != 0 {
+        let i = declare(q.index, q.t, 0, 0, How.Cell, q.c, false, n)
+        if i < LOCALS {
+            let k = new_term(vars[i].id, zero, 0, tys[q.t].lo, tys[q.t].hi)
+            zone_add(0, k, q.g2, -1)
+            zone_add(0, q.g1, k, 0)
+        }
+    }
+    if q.item != 0 and q.over != 0 {
+        let el = q.over
+        emit(B.LdF, clamp(q.a), 23, 0)
+        emit(ld, clamp(q.c), 23, 0)
+        emit(B.LdIdx, clamp(tys[el].size), 0, 0)
+        var p = frame_place(el, 0)
+        p.w = Where.Stack
+        let v = load(p)
+        let off = new_cells(tys[el].size)
+        settle(off, el)
+        _ = v
+        _ = declare(q.item, el, 0, 0, How.Cell, off, false, n)
+    }
+    block(nds[n].d, deep - 1)
+    place_lab(nxt)
+    if not q.rev { emit(B.Bump, clamp(q.c), q.step_, 0) }
+    jump(head)
+    times_ = keep_
+    zone_join(cz, 0)
+    place_lab(end)
+    loop_n = clamp(loop_n - 1)
+    zone_join(out, bz)
+    leave(min(vm_, var_n))
+}
+fn for_stmt(n: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let base_ = zone_get()
+    let cand = zone_get()
+    let out = zone_get()
+    let bz = zone_get()
+    let cz = zone_get()
+    kill_zone(out)
+    kill_zone(bz)
+    kill_zone(cz)
+    zone_copy(cand, 0)
+    let c = new_cells(1)
+    let h = new_cells(1)
+    let a = new_cells(1)
+    let mark = new_cells(1)
+    var q = ForInfo(t: Y_NAT, lo: int_val(0, 0), hi: int_val(0, 0), c: c, h: h, a: a, g1: 0, g2: TERMS, step_: 1, over: 0, len: 0, index: nds[n].s, item: 0, rev: nds[n].op == T.For, neg: false)
+    q.lo.cst = true
+    if nds[n].b == 0 {                     // for x in array
+        let b = base(nds[n].a, deep - 1)
+        if not b.ok { return }
+        let k = tys[b.t].k
+        if k != Ty.Arr and k != Ty.Slice and k != Ty.Str {
+            if not failed {
+                var m: Text = zero
+                text_str(mut m, "for iterates over a range a..b, an array or a text, not ")
+                type_text(mut m, b.t)
+                node_error(110, n, m, "")
+            }
+            return
+        }
+        if k == Ty.Arr {
+            need_address(b)
+            emit(B.StF, clamp(a), 0, 0)
+            q.hi = const_val(tys[b.t].n)
+        } else {
+            q.hi = push_pair(b)
+            emit(B.StF, clamp(h), 0, 0)
+            emit(B.StF, clamp(a), 0, 0)
+            emit(B.LdF, clamp(h), 0, 0)
+        }
+        emit(B.StF, clamp(h), 0, 0)
+        emit(B.Push, 0, 0, 0)
+        emit(B.StF, clamp(c), 0, 0)
+        q.over = if k == Ty.Str { Y_U8 } else { tys[b.t].el }
+        q.item = if nds[n].v != 0 { clamp(nds[n].v) } else { nds[n].s }
+        q.index = if nds[n].v != 0 { nds[n].s } else { 0 }
+        if q.item == S_ANY { q.item = 0 }
+    } else {
+        if nds[n].v != 0 { say_error(10, n, "a range provides only one variable", "") }
+        let lo = expr(nds[n].a, 0, deep - 1)
+        var hi = expr(nds[n].b, 0, deep - 1)
+        if not is_int(lo.t) or not is_int(hi.t) {
+            say_error(110, n, "integer bound expected", "")
+            return
+        }
+        if nds[n].flag {
+            emit(B.AddK, 0, 1, 0)
+            hi = arith_val(T.Plus, hi, one(), n)
+        }
+        if nds[n].c != 0 {
+            let s = const_int(nds[n].c, deep - 1) else return
+            if s < 1 or s > 1000000 { say_error(110, n, "step must be positive", "use `for i in reversed a..b` to count down") }
+            q.step_ = clamp(s)
+            if q.rev { say_error(10, n, "reversed and step cannot be combined", "") }
+        }
+        let rl = tight(lo)
+        let rh = tight(hi)
+        if rl.lo < -0x4000000000000000 or rh.hi > 0x7FFFFFFFFFFFFFFF - 1000000 and q.step_ > 1 or rl.hi > 0x7FFFFFFFFFFFFFFF or rh.hi > 0xFFFFFFFFFFFFFFFF { say_error(200, n, "loop bounds too large", "") }
+        emit(B.StF, clamp(if q.rev { c } else { h }), 0, 0)
+        emit(B.StF, clamp(if q.rev { h } else { c }), 0, 0)
+        q.neg = rl.lo < 0 or rh.lo < 0
+        q.lo = lo
+        q.hi = hi
+        q.lo.lo = rl.lo
+        q.lo.hi = rl.hi
+        q.hi.lo = rh.lo
+        q.hi.hi = rh.hi
+        let top_ = max(clamp(rh.hi, Whole) - 1, rl.lo)
+        q.t = int_type(clamp(rl.lo, -0x8000000000000000..=0x7FFFFFFFFFFFFFFF), clamp(top_, i64))
+    }
+    if q.over != 0 { q.t = int_type(0, clamp(clamp(tight(q.hi).hi, 1..=MAXCELL) - 1, i64)) }
+    // loop bounds: frozen quantities
+    if q.lo.cst { q.g1 = 0 } else {
+        q.g1 = new_term(0x80000000 | next_id(), zero, 0, q.lo.lo, q.lo.hi)
+        learn(q.g1, q.lo)
+    }
+    if not q.hi.cst {
+        q.g2 = new_term(0x80000000 | next_id(), zero, 0, tight(q.hi).lo, tight(q.hi).hi)
+        learn(q.g2, q.hi)
+    }
+    if failed { return }
+    emit(B.Mark, clamp(mark), 0, 0)
+    zone_copy(cand, 0)
+    quiet = clamp(quiet + 1)
+    let fr = frame_n
+    var stable = false
+    for turn in 0..8 {
+        if stable { break }
+        for_pass(n, q, cand, out, bz, cz, mark, deep - 1)
+        drop_temps()
+        stable = weaken_zone(cand, cz, cand, turn < 3)
+        frame_n = fr
+        failed = false
+    }
+    quiet = clamp(quiet - 1)
+    if not stable { types_only(cand) }
+    for_pass(n, q, cand, out, bz, cz, mark, deep - 1)
+    zone_copy(0, out)
+    free_term(q.g1)
+    if q.g2 < TERMS { free_term(q.g2) }
+    epoch = wrap(epoch + 1)
+    ztop = clamp(base_, 1..=ZONES)
+}
+
+// ---------------------------------------------------------------- calls
+struct RefArg { own: u32, path: [3]u32, depth: 0..=3, changes: bool, node: Nid, lo: i64, hi: i64 }
+fn root_var(n: Nid) -> Sym {
+    var e = n
+    for _ in 0..200 { if nds[e].k == K.Field or nds[e].k == K.Index or nds[e].k == K.Slice { e = nds[e].a } }
+    return if nds[e].k == K.Name { nds[e].s } else { 0 }
+}
+// Path of an argument, without emitting anything
+fn arg_path(n: Nid, mut r: RefArg, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let k = nds[n].k
+    if k == K.Name {
+        let i = find_var(nds[n].s)
+        let g = gsym[nds[n].s]
+        r.own = if i < LOCALS { vars[i].id } else if g.k == G.Var and g.i < GLOBS { globs[g.i].id } else { 0 }
+        r.depth = 0
+        return
+    }
+    if k == K.Slice {
+        arg_path(nds[n].a, mut r, deep - 1)
+        return
+    }
+    if k != K.Field and k != K.Index { return }
+    arg_path(nds[n].a, mut r, deep - 1)
+    var c: u32 = ANY
+    if k == K.Field { c = nds[n].s } else if nds[nds[n].b].k == K.Int { c = 0x80000000 | clamp(nums[nds[nds[n].b].v] else 0, 0..0x40000000) }
+    if r.depth < 3 {
+        r.path[r.depth] = c
+        r.depth += 1
+    }
+}
+fn constant_slice(n: Nid, mut r: RefArg) {
+    r.lo = 0
+    r.hi = 0x7FFFFFFFFFFFFFF
+    if nds[n].k != K.Slice {
+        r.hi = -1
+        return
+    }
+    if nds[n].b != 0 { if nds[nds[n].b].k == K.Int { r.lo = clamp(nums[nds[nds[n].b].v] else 0) } else { r.hi = -1 } }
+    if nds[n].c != 0 and r.hi >= 0 { if nds[nds[n].c].k == K.Int { r.hi = clamp(clamp(nums[nds[nds[n].c].v] else 0, i64) + (if nds[n].flag { 1 } else { 0 })) } else { r.hi = -1 } }
+}
+fn paths_meet(a: RefArg, b: RefArg) -> bool {
+    if a.own != b.own { return false }
+    for i in 0..min(a.depth, b.depth) { if not clash(a.path[i], b.path[i]) { return false } }
+    if a.hi >= 0 and b.hi >= 0 and a.depth == b.depth and (a.hi <= b.lo or b.hi <= a.lo) { return false }
+    return true
+}
+fn note_ref(mut refs: [16]RefArg, mut n: 0..=16, a: Nid, changes: bool) {
+    if n >= 16 or not is_place(a) { return }
+    var r: RefArg = zero
+    arg_path(a, mut r, DEEP)
+    constant_slice(a, mut r)
+    r.changes = changes
+    r.node = a
+    refs[n] = r
+    n += 1
+}
+fn check_alias(refs: [16]RefArg, count: 0..=16, f: 0..FUNS, n: Nid) {
+    for i in 0..count {
+        for j in i + 1..count { if (refs[i].changes or refs[j].changes) and paths_meet(refs[i], refs[j]) { say_error(300, n, "two arguments are the same memory, and one is mut", "pass copy(x), or separate the data") } }
+        for g in 0..glob_n { if globs[g].id == refs[i].own {
+            let bit = (funs[f].writes >> g & 1) == 1 or refs[i].changes and (funs[f].reads >> g & 1) == 1
+            if bit { name_error(302, n, "this function already accesses the global variable `", globs[g].s, "`: passing it as an argument too would create an alias", "remove the parameter, or pass copy(x)") }
+        } }
+    }
+}
+fn slice_arg(a: Nid, pt_: Tid, changes: bool, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let el = tys[pt_].el
+    if is_place(a) and nds[a].k != K.Slice {
+        let p = place(a, changes, deep - 1)
+        if not p.ok { return }
+        let k = tys[p.t].k
+        let ok = if k == Ty.Arr or k == Ty.Slice { if changes { tys[p.t].el == el } else { compatible(tys[p.t].el, el) } } else { k == Ty.Str and not changes and el == Y_U8 }
+        if not ok {
+            mismatch(a, pt_, p.t, "")
+            return
+        }
+        if k == Ty.Arr {
+            need_address(p)
+            push_int(tys[p.t].n)
+        } else { _ = load(p) }
+        return
+    }
+    if changes {
+        if not is_place(a) {
+            say_error(301, a, "modifiable destination expected", "")
+            return
+        }
+        let i = find_var(root_var(a))
+        let g = gsym[root_var(a)]
+        let ok = if i < LOCALS { vars[i].changes } else if g.k == G.Var and g.i < GLOBS { globs[g.i].changes } else { false }
+        if not ok { name_error(301, a, "`", root_var(a), "` cannot be modified", "declare with var, or mut as a parameter") }
+    }
+    let v = expr(a, 0, deep - 1)
+    let k = tys[v.t].k
+    if k == Ty.Arr and compatible(tys[v.t].el, el) {
+        push_int(tys[v.t].n)
+        return
+    }
+    if k == Ty.Slice and (tys[v.t].el == el or not changes and compatible(tys[v.t].el, el)) { return }
+    if v.t == Y_STR and el == Y_U8 and not changes { return }
+    if v.t != Y_BAD and v.t != Y_NEVER { mismatch(a, pt_, v.t, if changes { "mut requires exactly the same type" } else { "" }) }
+}
+fn infer(tn: Nid, a: Nid, mut sub: [3]Tid, f: 0..FUNS, deep: Deep) decreases deep {    // types of a generic function
+    if deep == 0 { return }
+    var tp = nds[funs[f].node].d
+    for i in 0..3 {
+        if tp == 0 { return }
+        let name_ = nds[tp].s
+        let k = nds[tn].k
+        if k == K.TName and nds[tn].s == name_ {
+            let t = type_of(a, deep - 1)
+            var u = t
+            if t == Y_INT or is_int(t) and nds[a].k != K.Name and nds[a].k != K.Field and nds[a].k != K.Index { u = Y_I64 }
+            if sub[i] == 0 { sub[i] = u } else if is_int(u) and is_int(sub[i]) and nds[a].k != K.Int { sub[i] = int_type(min(tys[u].lo, tys[sub[i]].lo), max(tys[u].hi, tys[sub[i]].hi)) }
+        } else if (k == K.TSlice or k == K.TArr) and sub[i] == 0 {
+            let e = if k == K.TSlice { nds[tn].a } else { nds[tn].b }
+            if nds[e].k == K.TName and nds[e].s == name_ {
+                let t = type_of(a, deep - 1)
+                sub[i] = if t == Y_STR { Y_U8 } else { tys[t].el }
+            }
+        }
+        tp = nds[tp].next
+    }
+}
+fn instance(f: 0..FUNS, sub: [3]Tid) -> 0..=INSTS {
+    for i in 0..inst_n { if insts[i].f == f and insts[i].sub[0] == sub[0] and insts[i].sub[1] == sub[1] and insts[i].sub[2] == sub[2] { return clamp(i) } }
+    if inst_n >= INSTS {
+        full = true
+        return INSTS
+    }
+    insts[inst_n] = Inst(f: f, sub: sub, entry: 0, frame: 0, args: 0, rets: 0)
+    inst_n += 1
+    return inst_n - 1
+}
+fn call_expr(n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let ct = is_ctor(n)
+    if ct != 0 { return expr_as(n, ct, deep - 1) }
+    let fnode = nds[n].a
+    if nds[fnode].k != K.Name {
+        say_error(110, n, if nds[fnode].k == K.Field { "Borne has no methods" } else { "this cannot be called" }, "write function(value, ...)")
+        return val(Y_BAD)
+    }
+    let s = nds[fnode].s
+    let g = gsym[s]
+    if g.k == G.Builtin or g.k == G.Prim and (s == S_F32 or s == S_F64) { return builtin(s, n, want, deep - 1) }
+    if g.k != G.Fn or g.i >= FUNS or find_var(s) < LOCALS {
+        unknown_name(fnode, s, "unknown function")
+        return val(Y_BAD)
+    }
+    let f: 0..FUNS = clamp(g.i)
+    let decl = funs[f].node
+    // as many arguments as parameters
+    var want_n: 0..=100 = 0
+    var got_n: 0..=100 = 0
+    var q = nds[decl].a
+    while q != 0 {
+        want_n = clamp(want_n + 1)
+        q = nds[q].next
+    }
+    var a = nds[n].b
+    while a != 0 {
+        got_n = clamp(got_n + 1)
+        a = nds[a].next
+    }
+    if want_n != got_n {
+        var m: Text = zero
+        sym_text(mut m, s)
+        format(mut m, " expects {want_n} argument(s), {got_n} given")
+        node_error(110, n, m, "")
+        return val(Y_BAD)
+    }
+    var sub: [3]Tid = zero
+    if nds[decl].d != 0 {
+        q = nds[decl].a
+        a = nds[n].b
+        while q != 0 and a != 0 {
+            infer(nds[q].a, nds[a].a, mut sub, f, deep - 1)
+            q = nds[q].next
+            a = nds[a].next
+        }
+        if sub[0] == 0 or sub[0] == Y_BAD {
+            say_error(110, n, "type cannot be inferred", "")
+            return val(Y_BAD)
+        }
+    }
+    let inst = instance(f, sub)
+    // the types of the signature are written with the type parameters of the called function
+    let mine = cur_inst
+    let old_syms = sub_syms
+    if inst < INSTS {
+        cur_inst = inst
+        set_subs(decl)
+    }
+    let ret = rtype(nds[decl].b, deep - 1)
+    var pts: [24]Tid = zero
+    q = nds[decl].a
+    for i in 0..24 { if q != 0 {
+        pts[i] = rtype(nds[q].a, deep - 1)
+        q = nds[q].next
+    } }
+    cur_inst = mine
+    sub_syms = old_syms
+    var slot: Cells = 0
+    if is_agg(ret) {
+        slot = new_cells(size_of(ret, DEEP))
+        emit(B.Lea, clamp(slot), 0, 0)
+    }
+    var refs: [16]RefArg = zero
+    var ref_n: 0..=16 = 0
+    q = nds[decl].a
+    var measure_ = val(Y_BAD)
+    for i in 0..24 {
+        if q == 0 { break }
+        // argument with this name, or with this rank
+        a = nds[n].b
+        var hit: Nid = 0
+        var pos = 0
+        while a != 0 {
+            if nds[a].s != 0 and nds[a].s == nds[q].s or nds[a].s == 0 and pos == i { hit = a }
+            pos = clamp(pos + 1)
+            a = nds[a].next
+        }
+        if hit == 0 {
+            name_error(110, n, "argument `", nds[q].s, "` missing", "")
+            return val(Y_BAD)
+        }
+        let x = nds[hit].a
+        let pt_ = pts[i]
+        let pm = nds[q].flag
+        if pm and not nds[hit].flag {
+            var m: Text = zero
+            text_str(mut m, "`")
+            sym_text(mut m, nds[q].s)
+            text_str(mut m, "` is modified by ")
+            sym_text(mut m, s)
+            text_str(mut m, ": the call must say so")
+            node_fix(301, x, m, "write mut before the argument", Fix.Mut)
+        }
+        if nds[hit].flag and not pm { say_error(301, x, "this function does not modify this argument", "remove mut") }
+        if pt_ == Y_BAD { failed = true } else if tys[pt_].k == Ty.Slice {
+            note_ref(mut refs, mut ref_n, x, pm)
+            slice_arg(x, pt_, pm, deep - 1)
+        } else if pm {
+            if not is_place(x) or nds[x].k == K.Slice { say_error(301, x, "modifiable variable expected", "") } else {
+                note_ref(mut refs, mut ref_n, x, true)
+                let p = place(x, true, deep - 1)
+                if p.ok {
+                    if p.t != pt_ { mismatch(x, pt_, p.t, "mut requires exactly the same type") }
+                    need_address(p)
+                }
+            }
+        } else {
+            if is_agg(pt_) { note_ref(mut refs, mut ref_n, x, false) }
+            let v = expr_as(x, pt_, deep - 1)
+            if nds[q].s == nds[decl].v and nds[q].s != 0 { measure_ = v }
+        }
+        q = nds[q].next
+    }
+    check_alias(refs, ref_n, f, n)
+    if (funs[f].scc[clamp(cur_fun / 64, 0..4)] >> (cur_fun & 63) & 1) == 1 and nds[decl].v != 0 { check_measure(n, measure_) }
+    for i in 0..glob_n { if (funs[f].writes >> i & 1) == 1 { forget(globs[i].id, zero, 0) } }
+    for r in refs[0..ref_n] { if r.changes and r.own != 0 { forget(r.own, r.path, r.depth) } }
+    count_steps(1, nds[n].at, 0)
+    if funs[f].native == 0 and ret != Y_NEVER { note_call(inst) }
+    if funs[f].native != 0 { emit(B.Native, funs[f].native, type_width(ret), 0) } else { emit(B.Call, inst, type_width(ret), 0) }
+    if ret == Y_NEVER {
+        kill_zone(0)
+        return val(Y_NEVER)
+    }
+    if is_agg(ret) { emit(B.Lea, clamp(slot), 0, 0) }
+    var v = val(ret)
+    if is_int(ret) {
+        v.lo = tys[ret].lo
+        v.hi = tys[ret].hi
+    }
+    if ret == Y_STR { v.hi = MAXCELL }
+    return v
+}
+fn check_measure(n: Nid, v: Val) {         // recursion: does the measure decrease?
+    let m = nds[funs[cur_fun].node].v
+    let i = find_var(clamp(m))
+    if m == 0 or i >= LOCALS or failed { return }
+    let me = term_val(find_or_make(vars[i]), tys[vars[i].t].lo, tys[vars[i].t].hi)
+    if not is_int(v.t) or not below(v, me, -1) { name_error(400, n, "this recursive call does not prove that `", clamp(m), "` decreases", "pass n - 1 (or less), after checking that n is large enough") }
+}
+fn find_or_make(v: Var_) -> Tm {
+    let f = find_term(v.id, zero, 0)
+    return if f < TERMS { f } else { new_term(v.id, zero, 0, tys[v.t].lo, tys[v.t].hi) }
+}
+fn set_subs(decl: Nid) {
+    var t = nds[decl].d
+    for i in 0..3 {
+        sub_syms[i] = if t != 0 { nds[t].s } else { 0 }
+        if t != 0 { t = nds[t].next }
+    }
+}
+
+// ---------------------------------------------------------------- built-in functions
+fn argument(n: Nid, i: nat) -> Nid {
+    var a = nds[n].b
+    for _ in 0..min(i, 100) { a = nds[a].next }
+    return a
+}
+fn arg_count(n: Nid, least_: nat, most: nat) -> bool {
+    var c = 0
+    var a = nds[n].b
+    while a != 0 {
+        c = clamp(c + 1)
+        a = nds[a].next
+    }
+    if c >= least_ and c <= most { return true }
+    var m: Text = zero
+    format(mut m, "{c} argument(s): {least_} are needed")
+    if most != least_ { format(mut m, " to {most}") }
+    node_error(110, n, m, "")
+    return false
+}
+fn out_parts(n: Nid, first: Nid, to_text: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    count_steps(NOEND, nds[n].at, 3)
+    var a = first
+    while a != 0 {
+        let x = nds[a].a
+        if nds[x].k == K.Interp {
+            var p = nds[x].a
+            while p != 0 {
+                out_value(p, to_text, deep - 1)
+                p = nds[p].next
+            }
+        } else { out_value(x, to_text, deep - 1) }
+        a = nds[a].next
+    }
+    _ = n
+}
+fn out_value(x: Nid, to_text: Nid, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    var dest: i64 = 0
+    if to_text != 0 {
+        let p = place(to_text, true, deep - 1)
+        need_address(p)
+        dest = 1
+    }
+    let v = expr(x, 0, deep - 1)
+    let k = tys[v.t].k
+    if is_bytes(v.t) { emit(B.Out, 0, dest, 0) } else if k == Ty.Arr and tys[v.t].el == Y_U8 {
+        push_int(tys[v.t].n)
+        emit(B.Out, 0, dest, 0)
+    } else if is_int(v.t) { emit(B.Out, 1, dest, 0) } else if v.t == Y_BOOL { emit(B.Out, 2, dest, 0) } else if is_float(v.t) { emit(B.Out, 3, dest, 0) } else if is_simple(v.t) { emit(B.OutEnum, rec_of(v.t), dest, 0) } else if k == Ty.Struct and recs[rec_of(v.t)].s == S_TEXT {
+        emit(B.Dup, 0, 0, 0)
+        emit(B.AddK, 0, 240, 0)
+        emit(B.Ld, 0, 0, 0)
+        emit(B.Out, 0, dest, 0)
+    } else if v.t != Y_BAD and v.t != Y_NEVER {
+        if not failed {
+            var m: Text = zero
+            type_text(mut m, v.t)
+            text_str(mut m, " cannot be printed directly")
+            node_error(110, x, m, if k == Ty.Opt { "`x else value`" } else { "print its fields" })
+        }
+    }
+}
+fn int_target(n: Nid, want: Tid, deep: Deep) -> Tid decreases deep {
+    if deep == 0 { return Y_BAD }
+    let b = argument(n, 1)
+    var t = want
+    if b != 0 { t = rtype(nds[b].a, deep - 1) } else if tys[want].k == Ty.Opt { t = tys[want].el }
+    if t == Y_BAD and b != 0 { return Y_BAD }
+    if t == 0 or not is_int(t) or t == Y_INT {
+        say_error(110, n, "a destination integer type is needed", "for example clamp(x, u8)")
+        return Y_BAD
+    }
+    return t
+}
+fn builtin(s: Sym, n: Nid, want: Tid, deep: Deep) -> Val decreases deep {
+    if deep == 0 { return val(Y_BAD) }
+    let bad_ = val(Y_BAD)
+    let a0 = argument(n, 0)
+    let x = nds[a0].a
+    if s == S_PRINT or s == S_WRITE {
+        out_parts(n, a0, 0, deep - 1)
+        if s == S_PRINT { emit(B.Out, 4, 0, 0) }
+        return val(Y_VOID)
+    }
+    if a0 == 0 {
+        say_error(110, n, "missing argument", "")
+        return bad_
+    }
+    if s == S_FORMAT {
+        if not nds[a0].flag {
+            say_error(301, n, "format(mut text, ...)", "")
+            return bad_
+        }
+        let t = type_of(x, deep - 1)
+        if recs[rec_of(t)].s != S_TEXT or tys[t].k != Ty.Struct {
+            say_error(110, n, "format writes into a Text", "")
+            return bad_
+        }
+        out_parts(n, nds[a0].next, x, deep - 1)
+        var r: RefArg = zero
+        arg_path(x, mut r, DEEP)
+        forget(r.own, r.path, r.depth)
+        return val(Y_VOID)
+    }
+    if s == S_WRAP or s == S_CLAMP or s == S_FIT {
+        if not arg_count(n, 1, 2) { return bad_ }
+        let t = int_target(n, want, deep - 1)
+        if t == Y_BAD {
+            failed = true
+            return bad_
+        }
+        let lo = tys[t].lo
+        let hi = tys[t].hi
+        if s == S_WRAP {
+            var w_: 0..=64 = 0
+            for i in 1..=64 { if clamp(hi, Whole) - clamp(lo, Whole) + 1 == shift_left(1, clamp(i)) and (lo == 0 or lo == -clamp(shift_left(1, clamp(i - 1)), Whole)) { w_ = i } }
+            if w_ == 0 {
+                say_error(110, n, "wrap needs a power-of-two type (u8…i64)", "use x % n")
+                return bad_
+            }
+            let k = nds[x].k
+            if k != K.Bin and k != K.Neg and k != K.Inv {
+                let v = expr(x, 0, deep - 1)
+                if not is_int(v.t) {
+                    mismatch(x, Y_INT, v.t, "")
+                    return bad_
+                }
+                if v.lo >= lo and v.hi <= hi {
+                    var r = v
+                    r.t = t
+                    return r
+                }
+            } else { wrap_expr(x, deep - 1) }
+            emit(if lo < 0 { B.WrapS } else { B.WrapU }, w_, 0, 0)
+            var r = val(t)
+            r.lo = lo
+            r.hi = hi
+            return r
+        }
+        let v = expr(x, 0, deep - 1)
+        if not is_int(v.t) {
+            mismatch(x, Y_INT, v.t, "")
+            return bad_
+        }
+        let r = tight(v)
+        var out = v
+        out.t = t
+        out.cst = false
+        if r.lo >= lo and r.hi <= hi { return out }
+        if s == S_CLAMP {
+            emit(B.Clamp, t, width(v) & 7, 0)
+            out.lo = clamp(max(min(r.lo, hi), lo), i128)
+            out.hi = max(min(r.hi, hi), lo)
+            if r.lo < lo { out.u = no_rel() }
+            if r.hi > hi { out.l = no_rel() }
+            return out
+        }
+        if not risk {
+            say_error(200, n, "fit can fail: this case must be handled", "`fit(x) else value`, or `if let y = fit(x, T) {{ ... }}`")
+            return bad_
+        }
+        guard_fails()
+        emit(B.Fit, t, width(v) & 7, risk_lab)
+        var c = int_val(lo, lo)
+        assume(T.Ge, v, c)
+        c.lo = hi
+        c.hi = hi
+        assume(T.Le, v, c)
+        out.lo = max(r.lo, lo)
+        out.hi = min(r.hi, hi)
+        return out
+    }
+    if s == S_MIN or s == S_MAX {
+        if not arg_count(n, 2, 2) { return bad_ }
+        let y = nds[argument(n, 1)].a
+        var fw: Tid = if is_float(want) { want } else { 0 }
+        if fw == 0 and lone(x) { fw = type_of(y, deep - 1) }
+        let a = expr(x, if is_float(fw) { fw } else { 0 }, deep - 1)
+        let b = expr(y, if is_float(a.t) { a.t } else { 0 }, deep - 1)
+        if is_float(a.t) and a.t == b.t {
+            emit(if s == S_MIN { B.FMin } else { B.FMax }, 0, 0, 0)
+            return val(a.t)
+        }
+        if not is_int(a.t) or not is_int(b.t) {
+            say_error(110, n, "two numbers of the same kind expected", "")
+            return bad_
+        }
+        return minmax(s == S_MIN, a, b)
+    }
+    if s == S_SWAP {
+        if not arg_count(n, 2, 2) { return bad_ }
+        let y = nds[argument(n, 1)].a
+        let p = place(x, true, deep - 1)
+        need_address(p)
+        let q = place(y, true, deep - 1)
+        need_address(q)
+        if not p.ok or not q.ok { return bad_ }
+        if p.t != q.t { say_error(110, n, "swap needs two places of the same type", "") }
+        emit(B.Swap, clamp(tys[p.t].size), 0, 0)
+        forget(p.own, p.path, p.depth)
+        forget(q.own, q.path, q.depth)
+        return val(Y_VOID)
+    }
+    if s == S_WIPE {
+        let p = place(x, true, deep - 1)
+        if not p.ok or tys[p.t].k == Ty.Slice {
+            say_error(110, n, "wipe clears a variable", "")
+            return bad_
+        }
+        need_address(p)
+        emit(B.Clear, clamp(tys[p.t].size), 0, 0)
+        forget(p.own, p.path, p.depth)
+        return val(Y_VOID)
+    }
+    if s == S_ROTL {
+        if not arg_count(n, 2, 2) { return bad_ }
+        var t = type_of(x, deep - 1)
+        if nds[x].k != K.Name and nds[x].k != K.Field and nds[x].k != K.Index and is_int(want) { t = want }
+        if not is_int(t) or tys[t].lo != 0 or tys[t].hi != 0xFFFFFFFF and tys[t].hi != 0xFFFFFFFFFFFFFFFF {
+            say_error(110, n, "rotl expects a u32 or u64", "store the value first: let x: u32 = ...")
+            return bad_
+        }
+        let w_: u32 = if tys[t].hi == 0xFFFFFFFF { 32 } else { 64 }
+        _ = expr_as(x, t, deep - 1)
+        _ = expr_as(nds[argument(n, 1)].a, int_type(0, w_ - 1), deep - 1)
+        emit(B.Rotl, w_, 0, 0)
+        var r = val(t)
+        r.hi = tys[t].hi
+        return r
+    }
+    if s == S_FETCH or s == S_EMBED or s == S_REVEAL {
+        name_error(500, n, "`", s, "` does not exist in the studio", "")
+        return bad_
+    }
+    // -- a single argument
+    if not arg_count(n, 1, 1) { return bad_ }
+    if s == S_COPY {
+        let v = expr(x, want, deep - 1)
+        if is_agg(v.t) {
+            let off = new_cells(tys[v.t].size)
+            settle(off, v.t)
+            emit(B.Lea, clamp(off), 0, 0)
+        }
+        return v
+    }
+    if s == S_ABS {
+        let v = expr(x, want, deep - 1)
+        if is_float(v.t) {
+            emit(B.FAbs, 0, 0, 0)
+            return v
+        }
+        if not is_int(v.t) {
+            mismatch(x, Y_INT, v.t, "")
+            return bad_
+        }
+        emit(B.Abs, 0, width(v) & 7, 0)
+        let r = tight(v)
+        let top_ = max(r.hi, -clamp(r.lo, Whole))
+        return int_val(if r.lo > 0 { r.lo } else if r.hi < 0 { -clamp(r.hi, Whole) } else { 0 }, top_)
+    }
+    if s == S_SQRT {
+        let v = expr(x, want, deep - 1)
+        if not is_float(v.t) {
+            mismatch(x, Y_F64, v.t, "")
+            return bad_
+        }
+        emit(B.FSqrt, 0, 0, 0)
+        if v.t == Y_F32 { emit(B.F32, 0, 0, 0) }
+        return v
+    }
+    if s == S_F32 or s == S_F64 {
+        let t: Tid = if s == S_F32 { Y_F32 } else { Y_F64 }
+        let v = expr(x, if nds[x].k == K.Int or nds[x].k == K.Float { t } else { 0 }, deep - 1)
+        if is_int(v.t) {
+            if v.lo < -0x8000000000000000 or v.hi > 0xFFFFFFFFFFFFFFFF { say_error(200, n, "float conversion of an integer wider than 64 bits", "reduce it first with clamp or wrap") }
+            emit(B.Float, 0, width(v) & 7, 0)
+            if t == Y_F32 { emit(B.F32, 1, 0, 0) }
+        } else if is_float(v.t) { if t == Y_F32 and v.t != t { emit(B.F32, 0, 0, 0) } } else {
+            mismatch(x, Y_INT, v.t, "a number")
+            return bad_
+        }
+        return val(t)
+    }
+    if s == S_INT {
+        let v = expr(x, 0, deep - 1)
+        if is_int(v.t) { return v }
+        if not is_float(v.t) {
+            mismatch(x, Y_F64, v.t, "")
+            return bad_
+        }
+        emit(B.Int, 0, 0, 0)
+        return int_val(-0x8000000000000000, 0x7FFFFFFFFFFFFFFF)
+    }
+    if s == S_POPCOUNT or s == S_CLZ or s == S_CTZ {
+        _ = expr_as(x, Y_U64, deep - 1)
+        emit(if s == S_POPCOUNT { B.PopCount } else if s == S_CLZ { B.Clz } else { B.Ctz }, 0, 0, 0)
+        return int_val(0, 64)
+    }
+    if s == S_BITS {
+        _ = expr_as(x, Y_F64, deep - 1)
+        return int_val(0, 0xFFFFFFFFFFFFFFFF)
+    }
+    if s == S_FROM_BITS {
+        _ = expr_as(x, Y_U64, deep - 1)
+        return val(Y_F64)
+    }
+    name_error(100, n, "`", s, "` is not supported here", "")
+    return bad_
+}
+
+// ---------------------------------------------------------------- whole program
+fn from_library(s: Sym) -> bool { return gsym[s].lib }
+fn const_init(n: Nid, t: Tid, at_: Cells, deep: Deep) decreases deep {     // initial value of a global
+    if deep == 0 { return }
+    let k = nds[n].k
+    if k == K.Zero {
+        if not zero_fits(t, DEEP) { say_error(110, n, "zero is not a value of this type", "") }
+        return
+    }
+    let q = tys[t]
+    match q.k {
+        Ty.Int => {
+            let v = const_int(n, deep - 1) else return
+            if v < q.lo or v > q.hi {
+                var m: Text = zero
+                big_text(mut m, v)
+                text_str(mut m, " is not in ")
+                type_text(mut m, t)
+                node_error(200, n, m, "")
+                return
+            }
+            if v != 0 { add_init(at_, 1, wrap(v), false) }
+        }
+        Ty.Bool => {
+            let v = ceval(n, deep - 1)
+            if v.k != Ck.Bool { mismatch(n, t, 0, "") } else if v.v != 0 { add_init(at_, 1, 1, false) }
+        }
+        Ty.F64, Ty.F32 => {
+            let v = ceval(n, deep - 1)
+            if v.k == Ck.Int { add_init(at_, 1, float_bits(f64(clamp(v.v, i64))), false) } else if v.k == Ck.Float { add_init(at_, 1, clamp(v.v), false) } else { say_error(110, n, "number expected", "") }
+        }
+        Ty.Str => {
+            let v = ceval(n, deep - 1)
+            if v.k != Ck.Text { say_error(110, n, "text expected", "") } else if nds[n].k != K.Interp {
+                let i: 0..4000 = clamp(v.v)
+                if piece_at[i] == 0 and pieces[i].len > 0 {
+                    piece_at[i] = data_n
+                    add_init(data_n, 1, i, true)
+                    data_n = clamp(data_n + pieces[i].len)
+                }
+                add_init(at_, 1, piece_at[i], false)
+                add_init(clamp(at_ + 1), 1, pieces[i].len, false)
+            }
+        }
+        Ty.Enum => {
+            if recs[rec_of(t)].simple and k == K.Field and enum_named(nds[n].a) == t {
+                let m = find_member(t, nds[n].s)
+                if m >= 2000 { name_error(100, n, "unknown variant `", nds[n].s, "`", "") } else { add_init(at_, 1, clamp(m - recs[rec_of(t)].first), false) }
+            } else { say_error(110, n, "constant initializer expected", "") }
+        }
+        Ty.Opt => {
+            if k == K.None { return }
+            const_init(n, q.el, at_, deep - 1)
+            add_init(clamp(at_ + q.size - 1), 1, 1, false)
+        }
+        Ty.Arr => {
+            let es = tys[q.el].size
+            if k == K.Repeat {
+                let c = const_int(nds[n].b, deep - 1) else return
+                if c != q.n {
+                    count_error(n, clamp(c), q.n)
+                    return
+                }
+                if es == 1 {               // a single order for the whole array
+                    let from = init_n
+                    const_init(nds[n].a, q.el, at_, deep - 1)
+                    if init_n > from and from < INITS { inits[from].count = q.n }
+                } else { for i in 0..clamp(q.n, 0..=4096) { const_init(nds[n].a, q.el, clamp(at_ + i * es), deep - 1) } }
+                return
+            }
+            if k == K.Str and q.el == Y_U8 and pieces[clamp(nds[n].v, 0..4000)].len == q.n {
+                add_init(at_, 1, nds[n].v, true)
+                return
+            }
+            if k == K.Name {
+                copy_const(n, t, at_, deep - 1)
+                return
+            }
+            if k != K.Array {
+                say_error(110, n, "constant array expected", "")
+                return
+            }
+            var e = nds[n].a
+            var i: Cells = 0
+            while e != 0 {
+                if i < q.n { const_init(e, q.el, clamp(at_ + i * es), deep - 1) }
+                i = clamp(i + 1)
+                e = nds[e].next
+            }
+            if i != q.n { count_error(n, i, q.n) }
+        }
+        Ty.Struct => {
+            if k == K.Name {
+                copy_const(n, t, at_, deep - 1)
+                return
+            }
+            if is_ctor(n) != t {
+                say_error(110, n, "constant initializer expected", "")
+                return
+            }
+            let r = rec_of(t)
+            var a = nds[n].b
+            var i: 0..=300 = 0
+            while a != 0 {
+                var f: 0..=2000 = clamp(recs[r].first + i)
+                if nds[a].s != 0 { f = find_member(t, nds[a].s) }
+                if f < 2000 and i < recs[r].count { const_init(nds[a].a, membs[f].t, clamp(at_ + membs[f].off), deep - 1) }
+                i = clamp(i + 1)
+                a = nds[a].next
+            }
+            if i != recs[r].count { count_error(n, i, recs[r].count) }
+        }
+        else => say_error(110, n, "constant initializer expected", "")
+    }
+}
+fn copy_const(n: Nid, t: Tid, at_: Cells, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    let g = gsym[nds[n].s]
+    if g.k == G.Const and const_is_var(g.i) and g.i < 600 { const_init(nds[consts_[g.i].node].b, t, at_, deep - 1) } else { say_error(110, n, "constant initializer expected", "") }
+}
+fn set_global(n: Nid, k: G, i: u32, lib: bool) {
+    let s = nds[n].s
+    if s == 0 { return }
+    failed = false
+    let g = gsym[s].k
+    if g == G.Builtin or g == G.Prim { name_error(101, n, "`", s, "` is reserved by the language", "") } else if g != G.Nothing and not (gsym[s].lib and not lib and mod_n > 2 and gsym[s].at >= mods[2].at and gsym[s].at < user_at and mods[mod_of(gsym[s].at)].name.buf[0..mods[mod_of(gsym[s].at)].name.len] != "extension.bn") { name_error(101, n, "`", s, "` is already defined", if gsym[s].lib { "this name exists in the library: choose another" } else { "" }) } else { gsym[s] = Global_(k: k, i: i, lib: lib, at: nds[n].at) }
+    failed = false
+}
+fn compiler_reset() {
+    for i in 0..=SYMS { gsym[i] = zero }
+    for i in 0..4096 { sym_heads[i] = 0 }
+    for i in 0..4000 { piece_at[i] = 0 }
+    bsrc_n = 0
+    tok_n = 0
+    sym_n = 0
+    num_n = 0
+    text_n = 0
+    piece_n = 0
+    row_n = 0
+    mod_n = 0
+    diag_n = 0
+    err_n = 0
+    quiet = 0
+    failed = false
+    stuck = false
+    nd_n = 0
+    decls_ = zero
+    const_n = 0
+    rec_n = 0
+    memb_n = 0
+    glob_n = 0
+    var_n = 0
+    fun_n = 0
+    inst_n = 0
+    init_n = 0
+    data_n = 16
+    code_n = 0
+    lab_n = 1
+    last_lab = 0
+    seen_n = 0
+    wide_n = 0
+    wides_lost = false
+    fact_n = 0
+    proof_n = 0
+    limit_n = 0
+    from_n = 0
+    edge_n = 0
+    times_ = 1
+    full = false
+    zones_full = false
+    loop_n = 0
+    risk = false
+    in_expr = false
+    in_logic = false
+    sub_syms = zero
+    nds[0] = zero
+    types_reset()
+    // words of the language, in the order of the S_... constants
+    for c in WORDS_ { if bsrc_n < SRC {
+        bsrc[bsrc_n] = c
+        bsrc_n += 1
+    } }
+    var from: At = 0
+    var i: Sym = 0
+    for p in 0..WORDS_.len {
+        if WORDS_[p] == ' ' {
+            let s = intern(from, clamp(p))
+            i = s
+            gsym[i] = Global_(k: G.Builtin, i: 0, lib: true, at: 0)
+            from = clamp(p + 1)
+        }
+    }
+    let free_words: [11]Sym = [S_LEN, S_INDEX, S_TEXT, S_BUF, S_MAIN, 27, 28, 29, 30, 31, S_ANY]
+    for w_ in free_words { gsym[w_] = zero }
+    for k in 0..9 {
+        let j = S_U8 + k
+        gsym[j] = Global_(k: G.Prim, i: int_type(STD_LO[k], STD_HI[k]), lib: true, at: 0)
+    }
+    gsym[41] = Global_(k: G.Prim, i: Y_BOOL, lib: true, at: 0)
+    gsym[S_STR] = Global_(k: G.Prim, i: Y_STR, lib: true, at: 0)
+    gsym[43] = Global_(k: G.Prim, i: Y_NEVER, lib: true, at: 0)
+    gsym[S_F32] = Global_(k: G.Prim, i: Y_F32, lib: true, at: 0)
+    gsym[S_F64] = Global_(k: G.Prim, i: Y_F64, lib: true, at: 0)
+    gsym[S_U128] = zero
+    gsym[S_I128] = zero
+    mods[0] = zero
+    mods[0].len = bsrc_n
+    mod_n = 1
+    note_rows(0, bsrc_n)
+}
+fn add_module(name_: []u8, s: []u8) -> At {                // returns its position
+    if mod_n >= 10 or bsrc_n + s.len + 2 > SRC {
+        full = true
+        return bsrc_n
+    }
+    let at_ = bsrc_n
+    for c in s { if bsrc_n < SRC {
+        bsrc[bsrc_n] = c
+        bsrc_n += 1
+    } }
+    if mod_n < 10 {
+        mods[mod_n] = zero
+        mods[mod_n].at = at_
+        mods[mod_n].len = clamp(bsrc_n - at_)
+        text_str(mut mods[mod_n].name, name_)
+        mod_n += 1
+    }
+    note_rows(at_, bsrc_n)
+    if bsrc_n < SRC {
+        bsrc[bsrc_n] = '\n'
+        bsrc_n += 1
+    }
+    return at_
+}
+var user_at: At = 0                        // start of the user's code; before it, the library
+fn parse_module(m: 0..10, library: bool) denies all {
+    let first = tok_n
+    stuck = false
+    let to = min(mods[m].at + mods[m].len, SRC)
+    let ok = lex(mods[m].at, to)
+    push_tok(T.Eof, 0, to, to)
+    if ok { parse_from(first, library) }
+}
+fn register() {                            // first pass: every global name
+    var n = decls_.first
+    while n != 0 {
+        let lib = nds[n].at < user_at
+        match nds[n].k {
+            K.Const => if const_n < 600 {
+                consts_[const_n] = Constant(node: n, busy: false, done: false, v: zero)
+                set_global(n, G.Const, const_n, lib)
+                const_n += 1
+            }
+            K.TypeD => set_global(n, G.Alias, n, lib)
+            K.Struct, K.Enum => if rec_n < 199 { register_rec(n, lib) } else { full = true }
+            K.Global => if glob_n < GLOBS {
+                set_global(n, G.Var, glob_n, lib)
+                glob_nodes[glob_n] = n
+                glob_n += 1
+            } else { full = true }
+            K.Fn => if fun_n < FUNS {
+                set_global(n, G.Fn, fun_n, lib)
+                funs[fun_n] = zero
+                funs[fun_n].node = n
+                funs[fun_n].last = if nds[n].next != 0 { clamp(nds[n].next - 1) } else { nd_n }
+                funs[fun_n].lib = lib
+                if nds[n].flag { funs[fun_n].native = fun_n + 1 }
+                fun_n += 1
+            } else { full = true }
+            K.Import => {
+                var ok = false
+                let p = pieces[clamp(nds[n].v, 0..4000)]
+                let b = min(p.at + p.len, TEXTS)
+                for m in mods[0..mod_n] { if bytes_equal(m.name.buf[0..m.name.len], texts[p.at..b]) { ok = true } }
+                if not ok { say_error(100, n, "file not found", "it must be on this machine's disk") }
+                failed = false
+            }
+            else => { }
+        }
+        n = nds[n].next
+    }
+}
+fn register_rec(n: Nid, lib: bool) {
+    let r = rec_n
+    if r >= 199 { return }
+    rec_n += 1
+    let many = nds[n].k == K.Enum
+    recs[r] = Rec(s: nds[n].s, many: many, simple: many, first: memb_n, count: 0, node: n, state: 0, t: 0)
+    recs[r].t = new_type(if many { Ty.Enum } else { Ty.Struct }, 0, 0, 0, 0, 1, r)
+    set_global(n, G.Rec, r, lib)
+    var m = nds[n].a
+    while m != 0 {
+        if memb_n >= 2000 {
+            full = true
+            return
+        }
+        membs[memb_n] = zero
+        membs[memb_n].s = nds[m].s
+        memb_n += 1
+        recs[r].count = clamp(recs[r].count + 1)
+        m = nds[m].next
+    }
+    if not many { return }
+    m = nds[n].a                           // data of each variant
+    var i = recs[r].first
+    while m != 0 and i < 2000 {
+        membs[i].first = memb_n
+        var d = nds[m].a
+        while d != 0 {
+            recs[r].simple = false
+            if memb_n >= 2000 {
+                full = true
+                return
+            }
+            membs[memb_n] = zero
+            membs[memb_n].s = nds[d].s
+            memb_n += 1
+            membs[i].count = clamp(membs[i].count + 1)
+            d = nds[d].next
+        }
+        i += 1
+        m = nds[m].next
+    }
+}
+fn bit_set(mut w_: [4]u64, i: 0..FUNS) { w_[i / 64] = w_[i / 64] | wrap(1 << (i & 63), u64) }
+fn bit_get(w_: [4]u64, i: 0..FUNS) -> bool { return (w_[i / 64] >> (i & 63) & 1) == 1 }
+fn analyse_calls() {                       // who calls whom, who reads and modifies which globals
+    for f in 0..fun_n {
+        for i in funs[f].node..funs[f].last + 1 {
+            if i > NODS { break }
+            let k = nds[i].k
+            if k == K.Name {
+                let g = gsym[nds[i].s]
+                if g.k == G.Var and g.i < GLOBS { funs[f].reads = funs[f].reads | wrap(1 << g.i, u128) }
+            }
+            if k == K.Call and nds[nds[i].a].k == K.Name {
+                let s = nds[nds[i].a].s
+                let g = gsym[s]
+                if g.k == G.Fn and g.i < FUNS { bit_set(mut funs[f].calls, clamp(g.i)) }
+                var a = nds[i].b
+                while a != 0 {
+                    if nds[a].flag or s == S_SWAP { mark_write(f, nds[a].a) }
+                    a = nds[a].next
+                }
+            }
+            if k == K.Assign { mark_write(f, nds[i].a) }
+        }
+    }
+    var reach: [FUNS][4]u64 = zero
+    for f in 0..fun_n { reach[f] = funs[f].calls }
+    var again_ = true
+    var turns = 0
+    while again_ and turns < 300 {
+        turns += 1
+        again_ = false
+        for f in 0..fun_n {
+            for g in 0..fun_n { if bit_get(reach[f], g) {
+                for w_ in 0..4 {
+                    let x = reach[f][w_] | reach[g][w_]
+                    if x != reach[f][w_] {
+                        reach[f][w_] = x
+                        again_ = true
+                    }
+                }
+                let r = funs[f].reads | funs[g].reads
+                let q = funs[f].writes | funs[g].writes
+                if r != funs[f].reads or q != funs[f].writes {
+                    funs[f].reads = r
+                    funs[f].writes = q
+                    again_ = true
+                }
+            } }
+        }
+    }
+    for f in 0..fun_n {
+        for g in 0..fun_n { if bit_get(reach[f], g) and bit_get(reach[g], f) { bit_set(mut funs[f].scc, g) } }
+        if bit_get(funs[f].scc, f) and nds[funs[f].node].v == 0 {
+            failed = false
+            var mutual = false
+            for g in 0..fun_n { if g != f and bit_get(funs[f].scc, g) { mutual = true } }
+            if mutual { name_error(400, funs[f].node, "mutual recursion through `", nds[funs[f].node].s, "`: the stack cannot be bounded", "give each function of the cycle a measure `decreases n`") } else { name_error(400, funs[f].node, "`", nds[funs[f].node].s, "` is recursive without a decreasing measure", "add after the return type: decreases n") }
+            failed = false
+        }
+    }
+}
+fn mark_write(f: 0..=FUNS, n: Nid) {
+    let g = gsym[root_var(n)]
+    if g.k == G.Var and g.i < GLOBS and f < FUNS { funs[f].writes = funs[f].writes | wrap(1 << g.i, u128) }
+}
+fn compile_inst(i: 0..INSTS) {
+    let f = insts[i].f
+    cur_inst = i
+    cur_fun = f
+    times_ = 1
+    costs[i] = zero
+    costs[i].from = edge_n
+    costs[i].to = edge_n
+    let decl = funs[f].node
+    set_subs(decl)
+    reset_terms()
+    for g in 0..glob_n { globs[g].id = 0x20000000 + g }
+    var_n = 0
+    frame_n = 0
+    loop_n = 0
+    failed = false
+    ret_t = rtype(nds[decl].b, DEEP)
+    if tys[ret_t].k == Ty.Slice { say_error(303, decl, "a function cannot return a slice (the memory could disappear)", "receive the destination as a mut parameter") }
+    if is_agg(ret_t) {
+        _ = size_of(ret_t, DEEP)
+        frame_n = 1
+    }
+    var p = nds[decl].a
+    var dec_ok = nds[decl].v == 0
+    while p != 0 {
+        let t = rtype(nds[p].a, DEEP)
+        let k = tys[t].k
+        let m = nds[p].flag
+        let off = new_cells(if k == Ty.Slice or t == Y_STR and not m { 2 } else { 1 })
+        _ = declare(nds[p].s, t, 0, 0, if k != Ty.Slice and (m or is_agg(t)) { How.Ref } else { How.Cell }, off, m, p)
+        if nds[p].s == nds[decl].v and is_int(t) and not m { dec_ok = true }
+        failed = false
+        p = nds[p].next
+    }
+    if not dec_ok { name_error(400, decl, "decreases ", clamp(nds[decl].v), ": non-mut integer parameter expected", "") }
+    failed = false
+    insts[i].args = frame_n
+    insts[i].entry = code_n
+    insts[i].rets = if ret_t == Y_VOID or ret_t == Y_NEVER or is_agg(ret_t) { 0 } else if ret_t == Y_STR { 2 } else { 1 }
+    last_lab = code_n
+    let errors_before = err_n
+    let from_seen = seen_n
+    block(nds[decl].c, DEEP)
+    if not zones[0].dead {
+        if ret_t == Y_VOID { emit(B.Ret, 0, 0, 0) } else if err_n == errors_before {
+            failed = false
+            if ret_t == Y_NEVER { name_error(401, decl, "`", nds[decl].s, "` can end without looping (type never)", "") } else { name_error(401, decl, "`", nds[decl].s, "` can end without returning a value", "") }
+        }
+    }
+    insts[i].frame = frame_n
+    for k in from_seen..seen_n { seen[k].to = code_n }
+    if zones_full {
+        failed = false
+        say_error(10, decl, "function nested too deep for the studio", "split it")
+        zones_full = false
+    }
+}
+// Compiles the modules already loaded. True if the program can be started.
+fn compile_program() -> bool {
+    push_int(0)                            // code[0]: launch; replaced below
+    emit(B.Trap, 0, 0, 0)
+    register()
+    for r in 0..rec_n {
+        failed = false
+        _ = size_of(recs[r].t, DEEP)
+    }
+    // constants of array or structure type, then global variables
+    for c in 0..const_n {
+        failed = false
+        let n = consts_[c].node
+        if nds[n].a == 0 { continue }
+        let t = rtype(nds[n].a, DEEP)
+        if is_agg(t) or is_simple(t) {
+            if glob_n < GLOBS {
+                globs[glob_n] = Var_(s: nds[n].s, t: t, lo: 0, hi: 0, how: How.Fixed, off: data_n, changes: false, id: 0, bad: false, at: nds[n].at)
+                glob_nodes[glob_n] = 0
+                consts_[c].done = true
+                consts_[c].v = Cval(k: Ck.Var, v: glob_n)
+                data_n = clamp(data_n + size_of(t, DEEP))
+                glob_n += 1
+            } else { full = true }
+        }
+    }
+    for g in 0..glob_n {
+        let n = glob_nodes[g]
+        if n == 0 { continue }
+        failed = false
+        let t = rtype(nds[n].a, DEEP)
+        if tys[t].k == Ty.Slice { say_error(303, n, "a slice []T cannot be stored", "") }
+        globs[g] = Var_(s: nds[n].s, t: t, lo: 0, hi: 0, how: How.Fixed, off: data_n, changes: true, id: 0x20000000 + g, bad: t == Y_BAD, at: nds[n].at)
+        data_n = clamp(data_n + size_of(t, DEEP))
+        if t != Y_BAD { const_init(nds[n].b, t, globs[g].off, DEEP) }
+    }
+    for c in 0..const_n {
+        failed = false
+        if consts_[c].v.k == Ck.Var { const_init(nds[consts_[c].node].b, globs[clamp(consts_[c].v.v, 0..GLOBS)].t, globs[clamp(consts_[c].v.v, 0..GLOBS)].off, DEEP) } else { _ = const_of(c, DEEP) }
+    }
+    failed = false
+    collect_keeps()
+    analyse_calls()
+    var main_: 0..=INSTS = INSTS
+    for f in 0..fun_n {
+        if funs[f].lib or nds[funs[f].node].d != 0 { continue }
+        let i = instance(f, zero)
+        if nds[funs[f].node].s == S_MAIN { main_ = i }
+    }
+    var i: 0..=INSTS = 0
+    while i < inst_n and i < INSTS {
+        if funs[insts[i].f].native == 0 { compile_inst(i) }
+        i += 1
+    }
+    if (full or data_n > 200000) and err_n == 0 {
+        failed = false
+        complain(10, user_at, user_at, "program too large for the studio", "reduce the arrays or split the program")
+    }
+    if err_n == 0 and limit_n > 0 { check_limits() }
+    if err_n == 0 and from_n > 0 { check_froms() }
+    if err_n > 0 or main_ >= INSTS or code_n == 0 { return false }
+    code[0] = Ins(op: B.Call, c: 0, a: main_, b: 0)
+    for k in 0..code_n { if code[k].c != 0 { code[k].c = clamp(labs[code[k].c] else 0) } }
+    return true
+}

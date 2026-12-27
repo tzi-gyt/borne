@@ -1,0 +1,17 @@
+var c: [150000]bool = zero
+fn main() {
+    var n: 0..=150000 = 0
+    for pass in 0..30 {
+        for i in 0..150000 { c[i] = false }
+        n = 0
+        for i in 2..150000 { if not c[i] {
+            n = clamp(n + 1)
+            var j = i * 2
+            while j < 150000 {
+                c[j] = true
+                j += i
+            }
+        } }
+    }
+    print("{n}")
+}

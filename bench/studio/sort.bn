@@ -1,0 +1,28 @@
+var t: [100000]u32 = zero
+fn sift(mut a: []u32, start: nat, end: nat) {
+    let n = min(end, a.len)
+    var root = start
+    while root < n {
+        let left = root * 2 + 1
+        if left >= n { return }
+        let child = if left + 1 < n and a[left] < a[left + 1] { left + 1 } else { left }
+        if a[root] >= a[child] { return }
+        swap(mut a[root], mut a[child])
+        root = child
+    }
+}
+fn main() {
+    for pass in 0..5 {
+        var s: u32 = 12345
+        for i in 0..100000 {
+            s = wrap(s * 1664525 + 1013904223)
+            t[i] = s
+        }
+        for k in reversed 0..50000 { sift(mut t, k, 100000) }
+        for e in reversed 1..100000 {
+            swap(mut t[0], mut t[e])
+            sift(mut t, 0, e)
+        }
+    }
+    print("{t[50000]}")
+}

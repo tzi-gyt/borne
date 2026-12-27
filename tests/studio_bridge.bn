@@ -1,0 +1,194 @@
+// Test bench of the compiler written in Borne: reads a program, shows its errors or runs it.
+// First byte: 'c' check, 'r' run, 'v' run while rechecking every proof, 'j' run as machine code ('J': and say how much), 'd' proven durations,
+// 'f' dependencies, 'k' three launches that pass on their keep variables ('K': forty, with damaged bytes in between), 'b' benchmark.
+import "../self/lex.bn"
+import "../self/parse.bn"
+import "../self/prove.bn"
+import "../self/types.bn"
+import "../self/gen.bn"
+import "../self/flow.bn"
+import "../self/keep.bn"
+import "../self/vm.bn"
+import "../self/jit.bn"
+const CORE = embed("../std/core.bn")
+const CANVAS = embed("../self/canvas.bn")
+struct Mono { glyph_: u32, size: 0..=4 }
+fn mono_glyph(t: Text, i: nat) -> Mono { return Mono(glyph_: t.buf[i] else 0, size: 1) }
+fn draw_mono(x: i32, y: i32, g: u32, c: u32) { dot(x, y, c ^ g) }
+// Running the produced code under Linux: pages are first writable, then executable, never both.
+trusted fn jit_seal() {
+    let base_ = addr_of(jbuf) + jskip
+    let ok = asm_get("mov rax, 10\nmov rdi, $1\nmov rsi, $2\nmov rdx, 5\nsyscall\nmov $0, rax", base_, JSIZE)
+    if ok != 0 { jready = false }
+}
+trusted fn jit_open() {
+    jskip = clamp((4096 - (addr_of(jbuf) & 4095)) & 4095)
+    let base_ = addr_of(jbuf) + jskip
+    _ = asm_get("mov rax, 10\nmov rdi, $1\nmov rsi, $2\nmov rdx, 3\nsyscall\nmov $0, rax", base_, JSIZE)
+    jst[J_BASE] = base_
+    jst[J_VST] = addr_of(vst)
+    jst[J_CALLS] = addr_of(vcalls)
+    jst[J_RET] = addr_of(jreturn)
+    jst[J_MEM] = addr_of(vmem)
+}
+trusted fn jit_enter(target_: u64) {
+    asm("mov rax, $0\nmov rcx, $1\nsub rsp, 136\npush rbx\npush rbp\npush r12\npush r13\npush r14\npush r15\nmov rbp, rcx\ncall rax\npop r15\npop r14\npop r13\npop r12\npop rbp\npop rbx\nadd rsp, 136", target_, addr_of(jst))
+}
+var input_: [70000]u8 = zero
+var keep_file: [65536]u8 = zero
+fn main() {
+    var n = 0
+    while n < input_.len {
+        let g = read_input(mut input_[n..input_.len])
+        if g == 0 { break }
+        n = clamp(n + g)
+    }
+    if n < 1 or n > input_.len { return }
+    let mode = input_[0]
+    paranoid = mode == 'v' or mode == 'K'
+    if mode == 'b' {                       // stopwatch: 200 compilations
+        var part: [4]nat = zero
+        for _ in 0..200 {
+            let t0 = clock_ns()
+            compiler_reset()
+            let t1 = clock_ns()
+            _ = add_module("std/core.bn", CORE)
+            _ = add_module("std/canvas.bn", CANVAS)
+            user_at = add_module("program.bn", input_[1..n])
+            parse_module(1, true)
+            parse_module(2, true)
+            let t2 = clock_ns()
+            parse_module(3, false)
+            let t3 = clock_ns()
+            _ = compile_program()
+            let t4 = clock_ns()
+            part[0] = clamp(part[0] + max(t1 - t0, 0))
+            part[1] = clamp(part[1] + max(t2 - t1, 0))
+            part[2] = clamp(part[2] + max(t3 - t2, 0))
+            part[3] = clamp(part[3] + max(t4 - t3, 0))
+        }
+        print("reset {part[0] / 200000} us, library {part[1] / 200000} us, reading {part[2] / 200000} us, proofs and code {part[3] / 200000} us")
+        return
+    }
+    compiler_reset()
+    _ = add_module("std/core.bn", CORE)
+    _ = add_module("std/canvas.bn", CANVAS)
+    user_at = add_module("program.bn", input_[1..n])
+    parse_module(1, true)
+    parse_module(2, true)
+    parse_module(3, false)
+    var ok = false
+    if err_n == 0 { ok = compile_program() }
+    if mode == 'f' and ok {                // dependencies of each function: parameters and globals
+        if not follow_flows() { print("lost") }
+        for f in 0..fun_n {
+            if funs[f].lib { continue }
+            var t: Text = zero
+            sym_text(mut t, nds[funs[f].node].s)
+            text_str(mut t, " :")
+            var d = flows[f].ret
+            var p = nds[funs[f].node].a
+            var i: 0..=16 = 0
+            while p != 0 {
+                if nds[p].flag {
+                    var m = flows[f].muts[min(i, 15)]
+                    m.p = m.p & ~wrap(1 << min(i, 15), u32)
+                    d = join(d, m)
+                }
+                i = clamp(i + 1)
+                p = nds[p].next
+            }
+            p = nds[funs[f].node].a
+            i = 0
+            while p != 0 {
+                if d.p >> min(i, 15) & 1 == 1 {
+                    text_str(mut t, " ")
+                    sym_text(mut t, nds[p].s)
+                }
+                i = clamp(i + 1)
+                p = nds[p].next
+            }
+            for g in 0..glob_n { if d.g >> g & 1 == 1 {
+                text_str(mut t, " ")
+                sym_text(mut t, globs[g].s)
+            } }
+            if d.out { text_str(mut t, " world") }
+            print("{t}")
+        }
+        return
+    }
+    for d in diags[0..diag_n] {
+        if d.warn and mode != 'c' { continue }
+        print("{if d.warn { \"W\" } else { \"E\" }}{d.code} {line_in(d.at)}:{col_in(d.at)} {d.msg} | {d.help}")
+    }
+    if err_n > 0 { return }
+    if mode == 'c' {
+        print("OK {code_n} {nd_n} {tok_n} {ty_n}")
+        return
+    }
+    if not ok {
+        print("no main")
+        return
+    }
+    if mode == 'd' {                       // steps at most of each user function
+        for i in 0..inst_n {
+            let f = insts[i].f
+            if funs[f].lib { continue }
+            total_cost(clamp(i), DEEP)
+            var t: Text = zero
+            sym_text(mut t, nds[funs[f].node].s)
+            print("{t} {costs[i].steps}")
+        }
+        return
+    }
+    link_natives()
+    if mode == 'k' or mode == 'K' {
+        var size = 0
+        var noise: u64 = n
+        for r in 0..(if mode == 'k' { 3 } else { 40 }) {
+            if not vm_reset() { return }
+            _ = keep_unpack(kept, mut vmem, keep_file[0..min(size, keep_file.len)])
+            var turns = 0
+            while (vstate == Vs.Running or vstate == Vs.Waiting) and turns < 3000 {
+                vm_run(100000)
+                if vstate == Vs.Waiting { vstate = Vs.Running }
+                turns += 1
+            }
+            if vstate == Vs.Broken { print("STOPPED line {line_in(vat)}: {vwhy}") }
+            if mode == 'k' { for i in 0..min(vout_n, OUTS) {
+                var one: [1]u8 = zero
+                one[0] = vout[i]
+                write(one)
+            } }
+            size = keep_pack(kept, vmem, mut keep_file)
+            if mode == 'K' { for _ in 0..r % 7 {
+                noise = wrap(noise * 6364136223846793005 + 1442695040888963407)
+                if size > 0 { keep_file[min(noise % size, keep_file.len - 1)] = wrap(noise >> 40) }
+            } }
+        }
+        print("kept {size} bytes")
+        return
+    }
+    if not vm_reset() { return }
+    if mode == 'j' or mode == 'J' {
+        jit_open()
+        jit_build()
+        jit_seal()
+    }
+    var turns = 0
+    let most = if mode == 'v' { 3000 } else { 60000 }   // 'v' gets damaged programs, which often loop
+    while (vstate == Vs.Running or vstate == Vs.Waiting) and turns < most {
+        if mode == 'j' or mode == 'J' { vm_go(1000000) } else { vm_run(100000) }
+        if vstate == Vs.Waiting { vstate = Vs.Running }
+        turns += 1
+    }
+    let from = if vout_n > OUTS { vout_n - OUTS } else { 0 }
+    for i in from..vout_n {
+        var one: [1]u8 = zero
+        one[0] = vout[i % OUTS]
+        write(one)
+    }
+    if mode == 'J' { print("NATIVE {jcount} functions out of {inst_n}, {jhot + jcold - HOT} bytes, {vm_turns} handovers") }
+    if vstate == Vs.Broken { print("STOPPED line {line_in(vat)}: {vwhy}") }
+    if vstate == Vs.Running { print("TOO LONG") }
+}

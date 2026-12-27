@@ -1,0 +1,119 @@
+// Test bridge: reads binary commands on standard input, prints the results in hexadecimal.
+import "crypto.bn"
+var b: [70000]u8 = zero
+var at: [8]0..65536 = zero
+var ln: [8]0..65536 = zero
+
+fn hexa(c: u8) {
+    let d = "0123456789abcdef"
+    print_byte(d[c >> 4])
+    print_byte(d[c & 15])
+}
+fn print_byte(c: u8) {
+    var t: Text = zero
+    text_push(mut t, c)
+    write(t)
+}
+fn read_all(mut buf: []u8) -> bool {
+    var n = 0
+    while n < buf.len {
+        let g = read_input(mut buf[n..buf.len])
+        if g == 0 { return false }
+        n = clamp(n + g)
+    }
+    return true
+}
+fn key_of(k: 0..8) -> Key32 {
+    var o: Key32 = zero
+    for i in 0..32 { o[i] = b[at[k] + i] }
+    return o
+}
+fn dump(k: Key32) { for c in k { hexa(reveal(c)) } }
+fn part(k: 0..8, mut out: []u8) { for i in 0..out.len { out[i] = if i < ln[k] { b[at[k] + i] else 0 } else { 0 } } }
+fn hash_of(k: 0..8) -> Hash { return if b[at[k]] == 0 { Hash.S256 } else if b[at[k]] == 1 { Hash.S384 } else { Hash.S512 } }
+
+fn main() {
+    while true {
+        var head: [18]u8 = zero
+        if not read_all(mut head) { return }
+        var pos: 0..=65535 = 0
+        for k in 0..8 {
+            at[k] = pos
+            ln[k] = head[2 + k * 2] | head[3 + k * 2] << 8
+            pos = clamp(pos + ln[k])
+        }
+        if not read_all(mut b[0..pos]) { return }
+        let a0 = at[0]
+        let e0 = a0 + ln[0]
+        let a1 = at[1]
+        let e1 = a1 + ln[1]
+        let a2 = at[2]
+        let e2 = a2 + ln[2]
+        let a3 = at[3]
+        let e3 = a3 + ln[3]
+        if e0 > 65535 or e1 > 65535 or e2 > 65535 or e3 > 65535 { return }
+        var out: Key32 = zero
+        var dig: [64]u8 = zero
+        match head[0] {
+            1 => {
+                digest(Hash.S256, b[a0..e0], b[a1..e1], mut dig)
+                for i in 0..32 { hexa(dig[i]) }
+            }
+            2 => {
+                digest(Hash.S384, b[a0..e0], b[a1..e1], mut dig)
+                for i in 0..48 { hexa(dig[i]) }
+            }
+            3 => {
+                digest(Hash.S512, b[a0..e0], b[a1..e1], mut dig)
+                for c in dig { hexa(c) }
+            }
+            4 => {
+                hmac(key_of(0), b[a1..e1], "", b[a2..e2], mut out)
+                dump(out)
+            }
+            5 => {
+                expand_label(key_of(0), "c hs traffic", b[a1..e1], mut out)
+                dump(out)
+            }
+            6, 7 => {
+                var nonce: [12]secret u8 = zero
+                for i in 0..12 { nonce[i] = b[a1 + i] }
+                var data: [16640]secret u8 = zero
+                let n = min(ln[3], 16640)
+                for i in 0..n { data[i] = b[a3 + i] else 0 }
+                var tag: [16]secret u8 = zero
+                if head[0] == 6 {
+                    aead_seal(key_of(0), nonce, b[a2..e2], mut data[0..n], mut tag)
+                    for i in 0..n { hexa(reveal(data[i])) }
+                    for c in tag { hexa(reveal(c)) }
+                } else {
+                    var t: [16]u8 = zero
+                    part(4, mut t)
+                    if aead_open(key_of(0), nonce, b[a2..e2], mut data[0..n], t) { for i in 0..n { hexa(reveal(data[i])) } } else { write("FORGED") }
+                }
+            }
+            8 => {
+                var p: [32]u8 = zero
+                part(1, mut p)
+                x25519(key_of(0), p, mut out)
+                dump(out)
+            }
+            9, 10 => {
+                let h = hash_of(1)
+                digest(h, b[a2..e2], "", mut dig)
+                let ok = if head[0] == 9 { rsa_pkcs1(b[a0..e0], 65537, h, dig, b[a3..e3]) } else { rsa_pss(b[a0..e0], 65537, h, dig, b[a3..e3]) }
+                write("{ok}")
+            }
+            11, 12 => {
+                let a4 = at[4]
+                let e4 = a4 + ln[4]
+                if e4 > 65535 { return }
+                let ok = if head[0] == 11 { ecdsa256(b[a0..e0], b[a1..e1], b[a2..e2], b[a3..e3], b[a4..e4]) } else { ecdsa384(b[a0..e0], b[a1..e1], b[a2..e2], b[a3..e3], b[a4..e4]) }
+                write("{ok}")
+            }
+            else => return
+        }
+        print("")
+        flush()
+    }
+}

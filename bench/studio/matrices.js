@@ -1,0 +1,1 @@
+const N=120,m=()=>Array.from({length:N},()=>new Float64Array(N)),a=m(),b=m(),c=m();for(let i=0;i<N;i++)for(let j=0;j<N;j++){a[i][j]=(i+j)*0.5;b[i][j]=i-j;}for(let r=0;r<20;r++)for(let i=0;i<N;i++)for(let j=0;j<N;j++){let s=0;for(let k=0;k<N;k++)s+=a[i][k]*b[k][j];c[i][j]=s;}console.log(c[17][33]);

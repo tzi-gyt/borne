@@ -1,0 +1,21 @@
+import "inflate.bn"
+var source: [4000000]u8 = zero
+var target: [16000000]u8 = zero
+trusted fn emit(b: []u8) { _ = write_fd(1, b) }
+fn main() {
+    var n = 0
+    while n < source.len {
+        let g = read_input(mut source[n..source.len])
+        if g == 0 { break }
+        n = clamp(n + g)
+    }
+    let t0 = clock_ns()
+    let m = gunzip(source[0..min(n, source.len)], mut target) else {
+        print("FAILED")
+        return
+    }
+    let t1 = clock_ns()
+    if m > target.len { return }
+    emit(target[0..m])
+    _ = t1 - t0
+}

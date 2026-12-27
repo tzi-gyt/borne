@@ -1,0 +1,24 @@
+// Rhythm: counts your keystrokes and your corrections.
+// It sees the keys, but has no way to send them.
+import "extension.bn"
+
+var keys: u64 = 0
+var fixes: u64 = 0
+var recent: [60]u16 = zero
+
+fn on_key(k: Keypress) -> Verdict {
+    keys = clamp(keys + 1)
+    if k.code == 8 { fixes = clamp(fixes + 1) }
+    let i = k.second % 60
+    recent[i] = clamp(recent[i] + 1)
+    return Verdict.Allow
+}
+
+fn on_second(second: nat) {
+    var sum: u64 = 0
+    for n in recent { sum = clamp(sum + n) }
+    recent[(second + 1) % 60] = 0
+    show(0, "keys", keys)
+    show(1, "corrections", fixes)
+    show(2, "last minute", sum)
+}

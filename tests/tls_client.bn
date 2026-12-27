@@ -1,0 +1,69 @@
+// Test TLS client: encrypted bytes on standard input and output; result on standard error.
+import "tls.bn"
+extern fn getrandom(mut buf: []u8, flags: u32) -> i64
+extern fn time(p: i64) -> i64
+
+trusted fn send_out(mut t: Tls) {
+    if t.out_len > 0 { _ = write_fd(1, t.out[0..t.out_len]) }
+    t.out_len = 0
+}
+trusted fn note(s: []u8) { _ = write_fd(2, s) }
+trusted fn random_key() -> Key32 {
+    var b: [32]u8 = zero
+    _ = getrandom(mut b, 0)
+    let k: Key32 = b
+    return k
+}
+trusted fn now() -> i64 { return time(0) }
+var link: Tls = zero
+
+fn main() {
+    var req: [600]u8 = zero
+    let hn = read_input(mut req[0..1])                 // length of the name, name, length of the path, path
+    if hn != 1 { return }
+    let n = min(req[0], 200)
+    var host: [200]u8 = zero
+    for i in 0..n {
+        _ = read_input(mut req[0..1])
+        host[i] = req[0]
+    }
+    _ = read_input(mut req[0..1])
+    let m = req[0]
+    var path: [256]u8 = zero
+    for i in 0..m {
+        _ = read_input(mut req[0..1])
+        path[i] = req[0]
+    }
+    tls_start(mut link, host[0..n], true, random_key(), random_key(), now())
+    send_out(mut link)
+    var asked = false
+    var buf: [4096]u8 = zero
+    while true {
+        let g = read_input(mut buf)
+        if g == 0 or g > 4096 { break }
+        var at = 0
+        while at < g {
+            at = clamp(at + tls_input(mut link, buf[at..g]))
+            if link.app_len > 0 {
+                note(link.app[0..link.app_len])
+                link.app_len = 0
+            } else if link.stage == Stage.Failed or link.stage == Stage.Closed { break }
+        }
+        if link.stage == Stage.Open and not asked {
+            asked = true
+            _ = tls_send(mut link, "GET ")
+            _ = tls_send(mut link, path[0..m])
+            _ = tls_send(mut link, " HTTP/1.1\r\nHost: ")
+            _ = tls_send(mut link, host[0..n])
+            _ = tls_send(mut link, "\r\nConnection: close\r\n\r\n")
+        }
+        send_out(mut link)
+        if link.stage == Stage.Failed or link.stage == Stage.Closed { break }
+    }
+    note("\n[")
+    note(if link.stage == Stage.Failed { "FAILED " } else { "DONE " })
+    note(tls_text(link.error))
+    note(" / ")
+    note(trust_text(link.trust))
+    note("]\n")
+}

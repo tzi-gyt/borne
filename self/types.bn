@@ -1,0 +1,637 @@
+// Borne in Borne: names, types, constants, and the layout of the program.
+const WORDS_ = "wrap clamp fit print write format min max abs sqrt int f32 f64 swap copy rotl popcount clz ctz float_bits float_from_bits len index Text buf main text_str text_nat text_int text_bool text_f64 u8 u16 u32 u64 i8 i16 i32 i64 nat bool str never u128 i128 reveal wipe _ fetch_add embed "
+const S_WRAP = 1
+const S_CLAMP = 2
+const S_FIT = 3
+const S_PRINT = 4
+const S_WRITE = 5
+const S_FORMAT = 6
+const S_MIN = 7
+const S_MAX = 8
+const S_ABS = 9
+const S_SQRT = 10
+const S_INT = 11
+const S_F32 = 12
+const S_F64 = 13
+const S_SWAP = 14
+const S_COPY = 15
+const S_ROTL = 16
+const S_POPCOUNT = 17
+const S_CLZ = 18
+const S_CTZ = 19
+const S_BITS = 20
+const S_FROM_BITS = 21
+const S_LEN = 22
+const S_INDEX = 23
+const S_TEXT = 24
+const S_BUF = 25
+const S_MAIN = 26
+const S_TEXT_STR = 27
+const S_U8 = 32
+const S_U64 = 35
+const S_STR = 42
+const S_U128 = 44
+const S_I128 = 45
+const S_REVEAL = 46
+const S_WIPE = 47
+const S_ANY = 48                           // `_`
+const S_FETCH = 49
+const S_EMBED = 50
+
+const TYPES = 1500
+const MAXCELL = 1099511627776
+type Tid = 0..=TYPES
+type Cells = 0..=MAXCELL
+enum Ty { Bad, Void, Never, None, Bool, Int, F64, F32, Str, Arr, Slice, Opt, Struct, Enum }
+struct TypeInfo { k: Ty, lo: i128, hi: i128, el: Tid, n: Cells, size: Cells, rec: 0..=200 }
+const Y_BAD = 0
+const Y_VOID = 1
+const Y_NEVER = 2
+const Y_NONE = 3
+const Y_BOOL = 4
+const Y_INT = 5                            // integer whose interval is carried by the value
+const Y_F64 = 6
+const Y_F32 = 7
+const Y_STR = 8
+const Y_U8 = 9
+const Y_U64 = 10
+const Y_I64 = 11
+const Y_NAT = 12
+const Y_BYTES = 13                         // []u8
+var tys: [TYPES + 1]TypeInfo = zero
+var ty_n: Tid = 0
+var ty_heads: [512]Tid = zero
+var ty_next: [TYPES + 1]Tid = zero
+
+// Structures and enumerations
+struct Rec { s: Sym, many: bool, simple: bool, first: 0..=2000, count: 0..=300, node: Nid, state: 0..=2, t: Tid }
+struct Memb { s: Sym, t: Tid, off: Cells, first: 0..=2000, count: 0..=300 }
+var recs: [200]Rec = zero
+var rec_n: 0..=200 = 0
+var membs: [2000]Memb = zero
+var memb_n: 0..=2000 = 0
+
+enum G { Nothing, Const, Alias, Rec, Var, Fn, Builtin, Prim }
+struct Global_ { k: G, i: u32, lib: bool, at: At }
+var gsym: [SYMS + 1]Global_ = zero
+enum Ck { None, Int, Float, Bool, Text, Var, Bad }
+struct Cval { k: Ck, v: i128 }
+struct Constant { node: Nid, busy: bool, done: bool, v: Cval }
+var consts_: [600]Constant = zero
+var const_n: 0..=600 = 0
+
+enum How { Cell, Ref, Fixed }              // value in the frame; address in the frame; fixed address
+struct Var_ { s: Sym, t: Tid, lo: i128, hi: i128, how: How, off: Cells, changes: bool, id: u32, bad: bool, at: At }
+const LOCALS = 400
+var vars: [LOCALS]Var_ = zero                // visible local variables, latest last
+var var_n: 0..=LOCALS = 0
+const GLOBS = 128
+var globs: [GLOBS]Var_ = zero
+var glob_n: 0..=GLOBS = 0
+var glob_nodes: [GLOBS]Nid = zero
+
+struct Fun { node: Nid, last: Nid, lib: bool, native: u32, calls: [4]u64, scc: [4]u64, reads: u128, writes: u128 }
+const FUNS = 256
+var funs: [FUNS]Fun = zero
+var fun_n: 0..=FUNS = 0
+
+// Instances of functions to compile (one per combination of types for generic functions)
+struct Inst { f: 0..FUNS, sub: [3]Tid, entry: 0..=CODE, frame: Cells, args: Cells, rets: 0..=2 }
+const INSTS = 400
+var insts: [INSTS]Inst = zero
+var inst_n: 0..=INSTS = 0
+var cur_inst: 0..INSTS = 0
+var cur_fun: 0..FUNS = 0
+
+// Data to place in memory before the launch
+struct Init { at: Cells, count: Cells, v: u64, text: bool }
+const INITS = 16000
+var inits: [INITS]Init = zero
+var init_n: 0..=INITS = 0
+var data_n: Cells = 16                     // next free address
+var piece_at: [4000]Cells = zero           // address of the texts already placed
+
+fn new_type(k: Ty, lo: i128, hi: i128, el: Tid, n: Cells, size: Cells, rec: 0..=200) -> Tid {
+    let h: u64 = wrap(k.index * 31 + wrap(lo, u64) * 7 + wrap(hi, u64) * 13 + el * 101 + n * 17 + rec * 1009)
+    let b = (h ^ h >> 9) & 511
+    var t = ty_heads[b]
+    var turns = 0
+    while t != 0 and turns < TYPES {
+        turns += 1
+        let q = tys[t]
+        if q.k == k and q.lo == lo and q.hi == hi and q.el == el and q.n == n and q.rec == rec { return t }
+        t = ty_next[t]
+    }
+    if ty_n >= TYPES { return Y_BAD }
+    ty_n += 1
+    tys[ty_n] = TypeInfo(k: k, lo: lo, hi: hi, el: el, n: n, size: size, rec: rec)
+    ty_next[ty_n] = ty_heads[b]
+    ty_heads[b] = ty_n
+    return ty_n
+}
+fn int_type(lo: i128, hi: i128) -> Tid { return new_type(Ty.Int, lo, hi, 0, 0, 1, 0) }
+fn base_type(at_: Tid, k: Ty, lo: i128, hi: i128, el: Tid, size: Cells) { if new_type(k, lo, hi, el, 0, size, 0) != at_ { ty_n = TYPES } }
+fn types_reset() {
+    ty_n = 0
+    for i in 0..512 { ty_heads[i] = 0 }
+    tys[0] = zero
+    base_type(Y_VOID, Ty.Void, 0, 0, 0, 0)
+    base_type(Y_NEVER, Ty.Never, 0, 0, 0, 0)
+    base_type(Y_NONE, Ty.None, 0, 0, 0, 0)
+    base_type(Y_BOOL, Ty.Bool, 0, 1, 0, 1)
+    base_type(Y_INT, Ty.Int, -0x40000000000000000000000000000000, 0x40000000000000000000000000000000, 0, 1)
+    base_type(Y_F64, Ty.F64, 0, 0, 0, 1)
+    base_type(Y_F32, Ty.F32, 0, 0, 0, 1)
+    base_type(Y_STR, Ty.Str, 0, 0, 0, 2)
+    base_type(Y_U8, Ty.Int, 0, 255, 0, 1)
+    base_type(Y_U64, Ty.Int, 0, 0xFFFFFFFFFFFFFFFF, 0, 1)
+    base_type(Y_I64, Ty.Int, -0x8000000000000000, 0x7FFFFFFFFFFFFFFF, 0, 1)
+    base_type(Y_NAT, Ty.Int, 0, 0x7FFFFFFFFFFFFFFF, 0, 1)
+    base_type(Y_BYTES, Ty.Slice, 0, 0, Y_U8, 2)
+}
+fn is_int(t: Tid) -> bool { return tys[t].k == Ty.Int }
+fn is_float(t: Tid) -> bool { return t == Y_F64 or t == Y_F32 }
+fn is_agg(t: Tid) -> bool {                // handled by address
+    let k = tys[t].k
+    return k == Ty.Arr or k == Ty.Opt or k == Ty.Struct or k == Ty.Enum and not recs[min(tys[t].rec, 199)].simple
+}
+fn rec_of(t: Tid) -> 0..200 { return min(tys[t].rec, 199) }
+fn is_simple(t: Tid) -> bool { return tys[t].k == Ty.Enum and recs[rec_of(t)].simple }
+fn is_bytes(t: Tid) -> bool { return t == Y_STR or t == Y_BYTES }
+fn signed(t: Tid) -> bool { return tys[t].lo < 0 }
+
+fn big_text(mut t: Text, v: i128) {
+    if v < 0 { text_push(mut t, '-') }
+    let a: u128 = clamp(if v < 0 { -clamp(v, -0x40000000000000000000000000000000..=0) } else { v })
+    if a <= 0xFFFFFFFFFFFFFFFF { text_nat(mut t, clamp(a)) } else {
+        // three groups of digits, without a 128-bit division
+        var digits: [40]u8 = zero
+        for i in reversed 0..128 {
+            var carry: 0..=9 = clamp(a >> i & 1)
+            for k in 0..40 {
+                let q = clamp(digits[k], 0..=9) * 2 + carry
+                digits[k] = q % 10
+                carry = q / 10
+            }
+        }
+        var on = false
+        for k in reversed 0..40 {
+            if digits[k] != 0 { on = true }
+            if on { text_push(mut t, '0' + clamp(digits[k], 0..=9)) }
+        }
+    }
+}
+const STD_NAMES: [9]str = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "nat"]
+const STD_LO: [9]i64 = [0, 0, 0, 0, -128, -32768, -2147483648, -9223372036854775808, 0]
+const STD_HI: [9]u64 = [255, 65535, 4294967295, 18446744073709551615, 127, 32767, 2147483647, 9223372036854775807, 9223372036854775807]
+fn range_text(mut t: Text, lo: i128, hi: i128) {
+    big_text(mut t, lo)
+    if lo != hi {
+        text_str(mut t, " to ")
+        big_text(mut t, hi)
+    }
+}
+fn type_text(mut t: Text, id: Tid) {       // no recursion: prefixes, then the name
+    var c = id
+    for _ in 0..12 {
+        let q = tys[c]
+        match q.k {
+            Ty.Arr => {
+                format(mut t, "[{q.n}]")
+                c = q.el
+                continue
+            }
+            Ty.Slice => {
+                text_str(mut t, "[]")
+                c = q.el
+                continue
+            }
+            Ty.Opt => {
+                text_str(mut t, "?")
+                c = q.el
+                continue
+            }
+            Ty.Int => {
+                if c == Y_INT {
+                    text_str(mut t, "integer")
+                    return
+                }
+                for i in 0..9 { if q.lo == STD_LO[i] and q.hi == STD_HI[i] {
+                    text_str(mut t, STD_NAMES[i])
+                    return
+                } }
+                big_text(mut t, q.lo)
+                text_str(mut t, "..=")
+                big_text(mut t, q.hi)
+            }
+            Ty.Struct, Ty.Enum => sym_text(mut t, recs[rec_of(c)].s)
+            Ty.Bool => text_str(mut t, "bool")
+            Ty.F64 => text_str(mut t, "f64")
+            Ty.F32 => text_str(mut t, "f32")
+            Ty.Str => text_str(mut t, "str")
+            Ty.Void => text_str(mut t, "()")
+            Ty.Never => text_str(mut t, "never")
+            Ty.None => text_str(mut t, "none")
+            Ty.Bad => text_str(mut t, "?")
+        }
+        return
+    }
+}
+
+// ---------------------------------------------------------------- common errors
+fn node_error(code: u16, n: Nid, m: Text, help: []u8) {
+    var h: Text = zero
+    text_str(mut h, help)
+    add_diag(code, nds[n].at, nds[n].to, m, h, Fix.No)
+}
+fn node_fix(code: u16, n: Nid, m: Text, help: []u8, fix: Fix) {
+    var h: Text = zero
+    text_str(mut h, help)
+    let before_ = diag_n
+    add_diag(code, nds[n].from, nds[n].to, m, h, fix)
+    if diag_n > before_ and before_ < DIAGS { diags[before_].at = nds[n].from }
+}
+fn say_error(code: u16, n: Nid, msg: []u8, help: []u8) {
+    var m: Text = zero
+    text_str(mut m, msg)
+    node_error(code, n, m, help)
+}
+fn name_error(code: u16, n: Nid, before_: []u8, s: Sym, after_: []u8, help: []u8) {
+    var m: Text = zero
+    text_str(mut m, before_)
+    sym_text(mut m, s)
+    text_str(mut m, after_)
+    node_error(code, n, m, help)
+}
+fn mismatch(n: Nid, want: Tid, got_: Tid, help: []u8) {
+    if want == Y_BAD or got_ == Y_BAD {
+        failed = true
+        return
+    }
+    var m: Text = zero
+    type_text(mut m, want)
+    text_str(mut m, " expected, found ")
+    type_text(mut m, got_)
+    text_str(mut m, " found")
+    node_error(110, n, m, help)
+}
+// Bounded edit distance, to suggest the closest name
+fn closeness(a: Sym, b: Sym) -> nat {
+    let la: nat = min(syms[a].len, 24)
+    let lb: nat = min(syms[b].len, 24)
+    var row: [25]u8 = zero
+    for j in 0..=lb { if j < 25 { row[j] = clamp(j) } }
+    for i in 0..la {
+        var diag_: u8 = row[0]
+        row[0] = clamp(i + 1)
+        for j in 0..lb {
+            if j >= 24 { break }
+            let old = row[j + 1]
+            let same = byte_at(syms[a].at + i) == byte_at(syms[b].at + j)
+            row[j + 1] = min(clamp(diag_ + (if same { 0 } else { 1 }), u8), clamp(min(old, row[j]) + 1, u8))
+            diag_ = old
+        }
+    }
+    return row[min(lb, 24)]
+}
+fn unknown_name(n: Nid, s: Sym, what: []u8) {
+    if failed { return }
+    var best: Sym = 0
+    var score: nat = 3
+    for k in 1..=sym_n {
+        if k == s { continue }
+        var seen_ = gsym[k].k != G.Nothing
+        for v in vars[0..var_n] { if v.s == k { seen_ = true } }
+        if seen_ {
+            let d = closeness(s, k)
+            if d < score and d * 2 < syms[s].len + 1 {
+                score = d
+                best = k
+            }
+        }
+    }
+    var m: Text = zero
+    text_str(mut m, what)
+    text_str(mut m, "`")
+    sym_text(mut m, s)
+    text_str(mut m, "`")
+    var h: Text = zero
+    if best != 0 {
+        text_str(mut h, "did you mean `")
+        sym_text(mut h, best)
+        text_str(mut h, "`?")
+    }
+    let before_ = diag_n
+    add_diag(100, nds[n].from, nds[n].to, m, h, if best != 0 { Fix.Rename } else { Fix.No })
+    if diag_n > before_ and before_ < DIAGS { diags[before_].word = best }
+}
+
+// ---------------------------------------------------------------- compile-time constants
+fn cint_(v: i128) -> Cval { return Cval(k: Ck.Int, v: v) }
+type Half = -0x10000000000000000..=0x10000000000000000
+fn shift_left(a: i128, b: 0..=127) -> i128 {
+    var r = clamp(a, Whole)
+    for _ in 0..b { r = clamp(r * 2, Whole) }
+    return r
+}
+fn floor_div(a: i128, b: i128) -> i128 {   // operands of 65 bits at most
+    if b == 0 { return 0 }
+    let neg_ = (a < 0) != (b < 0)
+    let x: u64 = clamp(if a < 0 { -clamp(a, Half) } else { a })
+    let y: u64 = clamp(if b < 0 { -clamp(b, Half) } else { b })
+    if y == 0 { return 0 }
+    let q = x / y
+    return if neg_ { if x % y != 0 { -q - 1 } else { -q } } else { q }
+}
+fn floor_mod(a: i128, b: i128) -> i128 { return clamp(clamp(a, Half) - clamp(times(clamp(floor_div(a, b), Half), clamp(b, Half)), Whole)) }
+fn times(a: i128, b: i128) -> i128 {       // exact below 2^126, saturated above
+    let small = 0xFFFFFFFFFFFFFFF
+    if -small <= a <= small and -small <= b <= small { return a * b }
+    if a == 0 or b == 0 { return 0 }
+    // unsigned magnitudes, the smaller in y; x is split into two halves of 62 bits
+    let p = abs(clamp(a, Whole))
+    let q = abs(clamp(b, Whole))
+    let x = max(p, q)
+    let y = min(p, q)
+    var r: i128 = 0x40000000000000000000000000000000
+    let hx = x >> 62
+    if y <= 0x10000000000000000 and hx <= 0x7FFFFFFFFFFFFFF {
+        let high = hx * y
+        if high <= 0xFFFFFFFFFFFFFFFF { r = min(high * 0x4000000000000000 + (x & 0x3FFFFFFFFFFFFFFF) * y, 0x40000000000000000000000000000000) }
+    }
+    return if (a < 0) != (b < 0) { -clamp(r, -0x40000000000000000000000000000000..=0x40000000000000000000000000000000) } else { r }
+}
+fn const_of(i: 0..=600, deep: Deep) -> Cval decreases deep {
+    let bad_ = Cval(k: Ck.Bad, v: 0)
+    if i >= 600 or deep == 0 { return bad_ }
+    if consts_[i].done { return consts_[i].v }
+    if consts_[i].busy {
+        say_error(100, consts_[i].node, "constant defined by itself", "")
+        return bad_
+    }
+    consts_[i].busy = true
+    let n = consts_[i].node
+    var v = ceval(nds[n].b, deep - 1)
+    if nds[n].a != 0 and v.k != Ck.Bad {
+        let t = rtype(nds[n].a, deep - 1)
+        if is_float(t) and v.k == Ck.Int { v = Cval(k: Ck.Float, v: float_bits(f64(clamp(v.v, i64)))) }
+        if is_int(t) and v.k == Ck.Int and (v.v < tys[t].lo or v.v > tys[t].hi) { say_error(200, n, "constant outside its type", "") }
+    }
+    consts_[i].busy = false
+    consts_[i].done = true
+    consts_[i].v = v
+    return v
+}
+fn ceval(n: Nid, deep: Deep) -> Cval decreases deep {
+    let bad_ = Cval(k: Ck.Bad, v: 0)
+    if deep == 0 { return bad_ }
+    let k = nds[n].k
+    match k {
+        K.Int => return cint_(nums[nds[n].v] else 0)
+        K.Float => return Cval(k: Ck.Float, v: nums[nds[n].v] else 0)
+        K.Bool => return Cval(k: Ck.Bool, v: if nds[n].flag { 1 } else { 0 })
+        K.Str => return Cval(k: Ck.Text, v: nds[n].v)
+        K.Interp => { if nds[n].a == 0 { return Cval(k: Ck.Text, v: 0) } }
+        K.Name => {
+            let g = gsym[nds[n].s]
+            if g.k == G.Const and find_var(nds[n].s) >= LOCALS { return const_of(clamp(g.i), deep - 1) }
+        }
+        K.Neg => {
+            let v = ceval(nds[n].a, deep - 1)
+            if v.k == Ck.Int { return cint_(-clamp(v.v, Whole)) }
+            if v.k == Ck.Float { return Cval(k: Ck.Float, v: float_bits(-float_from_bits(clamp(v.v)))) }
+        }
+        K.Inv => {
+            let v = ceval(nds[n].a, deep - 1)
+            if v.k == Ck.Int { return cint_(-1 - clamp(v.v, Whole)) }
+        }
+        K.Field => {
+            if nds[n].s == S_LEN {
+                let e = nds[n].a
+                if nds[e].k == K.Name {
+                    let g = gsym[nds[e].s]
+                    if find_var(nds[e].s) < LOCALS { return bad_const(n) }
+                    if g.k == G.Var and g.i < GLOBS {
+                        let t = globs[g.i].t
+                        if tys[t].k == Ty.Arr { return cint_(tys[t].n) }
+                    }
+                }
+                let v = ceval(e, deep - 1)
+                if v.k == Ck.Text { return cint_((pieces[clamp(v.v, 0..4000)]).len) }
+            }
+        }
+        K.Bin => {
+            let a = ceval(nds[n].a, deep - 1)
+            let b = ceval(nds[n].b, deep - 1)
+            let op = nds[n].op
+            if a.k == Ck.Int and b.k == Ck.Int {
+                if (op == T.Slash or op == T.Percent) and b.v == 0 {
+                    say_error(202, n, "division by zero", "")
+                    return bad_
+                }
+                let x = clamp(a.v, Whole)
+                let y = clamp(b.v, Whole)
+                return cint_(match op {
+                    T.Plus => x + y
+                    T.Minus => x - y
+                    T.Star => times(x, y)
+                    T.Slash => floor_div(x, y)
+                    T.Percent => floor_mod(x, y)
+                    T.Amp => x & y
+                    T.Pipe => x | y
+                    T.Caret => x ^ y
+                    T.Shl => shift_left(x, clamp(y))
+                    T.Shr => x >> clamp(y, 0..=127)
+                    else => 0
+                })
+            }
+            if a.k == Ck.Float and b.k == Ck.Float {
+                let x = float_from_bits(clamp(a.v))
+                let y = float_from_bits(clamp(b.v))
+                return Cval(k: Ck.Float, v: float_bits(match op {
+                    T.Plus => x + y
+                    T.Minus => x - y
+                    T.Star => x * y
+                    T.Slash => x / y
+                    else => 0.0
+                }))
+            }
+            if a.k == Ck.Bad or b.k == Ck.Bad { return bad_ }
+        }
+        else => { }
+    }
+    return bad_const(n)
+}
+fn bad_const(n: Nid) -> Cval {
+    say_error(100, n, "constant value expected (computable at compile time)", "")
+    return Cval(k: Ck.Bad, v: 0)
+}
+fn find_var(s: Sym) -> 0..=LOCALS {
+    if s == 0 { return LOCALS }
+    for i in reversed 0..var_n { if vars[i].s == s { return clamp(i) } }
+    return LOCALS
+}
+fn const_int(n: Nid, deep: Deep) -> ?i128 decreases deep {
+    if deep == 0 { return none }
+    let v = ceval(n, deep - 1)
+    if v.k == Ck.Int { return v.v }
+    if v.k != Ck.Bad { say_error(110, n, "constant integer expected", "") }
+    return none
+}
+
+// ---------------------------------------------------------------- types written in the program
+fn rtype(n: Nid, deep: Deep) -> Tid decreases deep {
+    if n == 0 { return Y_VOID }
+    if deep == 0 { return Y_BAD }
+    match nds[n].k {
+        K.TName => {
+            let s = nds[n].s
+            for i in 0..3 {                // type parameter of a generic function
+                if sub_syms[i] == s and s != 0 { return insts[cur_inst].sub[i] }
+            }
+            let g = gsym[s]
+            if g.k == G.Prim { return clamp(g.i) }
+            if g.k == G.Rec and g.i < 200 { return recs[g.i].t }
+            if g.k == G.Alias { return rtype(nds[clamp(g.i, Nid)].a, deep - 1) }
+            unknown_name(n, s, "unknown type")
+            return Y_BAD
+        }
+        K.TRange => {
+            let lo = const_int(nds[n].a, deep - 1) else return Y_BAD
+            let hi0 = const_int(nds[n].b, deep - 1) else return Y_BAD
+            let hi = clamp(clamp(hi0, Whole) - (if nds[n].flag { 0 } else { 1 }), Whole)
+            if lo > hi {
+                say_error(110, n, "empty range", "")
+                return Y_BAD
+            }
+            if lo < -0x8000000000000000 or hi > 0xFFFFFFFFFFFFFFFF or lo < 0 and hi > 0x7FFFFFFFFFFFFFFF {
+                say_error(110, n, "in the studio, a stored integer fits in 64 bits", "")
+                return Y_BAD
+            }
+            return int_type(lo, hi)
+        }
+        K.TOpt => {
+            let t = rtype(nds[n].a, deep - 1)
+            if t == Y_BAD { return t }
+            return new_type(Ty.Opt, 0, 0, t, 0, clamp(size_of(t, deep - 1) + 1), 0)
+        }
+        K.TSlice => {
+            let t = rtype(nds[n].a, deep - 1)
+            return if t == Y_BAD { t } else { new_type(Ty.Slice, 0, 0, t, 0, 2, 0) }
+        }
+        K.TArr => {
+            let c = const_int(nds[n].a, deep - 1) else return Y_BAD
+            if c <= 0 or c > 16777216 {
+                say_error(110, n, "invalid array size", "")
+                return Y_BAD
+            }
+            let t = rtype(nds[n].b, deep - 1)
+            if t == Y_BAD { return t }
+            if tys[t].k == Ty.Slice {
+                say_error(303, n, "a slice []T cannot be stored: it only exists as a parameter", "")
+                return Y_BAD
+            }
+            let count: 0..=16777216 = clamp(c)
+            return new_type(Ty.Arr, 0, 0, t, count, clamp(count * size_of(t, deep - 1)), 0)
+        }
+        else => return Y_BAD
+    }
+}
+var sub_syms: [3]Sym = zero
+// Size in cells; also computes the layout of structures on the way
+fn size_of(t: Tid, deep: Deep) -> Cells decreases deep {
+    if deep == 0 { return 1 }
+    let k = tys[t].k
+    if k != Ty.Struct and k != Ty.Enum { return tys[t].size }
+    let r = rec_of(t)
+    if recs[r].state == 2 { return tys[t].size }
+    if recs[r].state == 0 { fill_rec(r, deep - 1) }
+    if recs[r].state == 2 { return tys[t].size }
+    if recs[r].state == 1 {
+        name_error(110, recs[r].node, "`", recs[r].s, " contains itself: its size would be infinite", "")
+        return 1
+    }
+    recs[r].state = 1
+    var total: Cells = 0
+    if recs[r].many {
+        var widest: Cells = 0
+        for i in recs[r].first..recs[r].first + recs[r].count {
+            if i < 2000 {
+                let w_ = lay_members(membs[i].first, membs[i].count, 1, deep - 1)
+                widest = max(widest, clamp(w_ - 1, Cells))
+            }
+        }
+        total = if recs[r].simple { 1 } else { clamp(widest + 1) }
+    } else { total = lay_members(recs[r].first, recs[r].count, 0, deep - 1) }
+    recs[r].state = 2
+    tys[t].size = total
+    return total
+}
+// Types of the fields, resolved on first need
+fn fill_rec(r: 0..200, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    if not recs[r].many {
+        fill_members(nds[recs[r].node].a, recs[r].first, deep - 1)
+        return
+    }
+    var v = nds[recs[r].node].a
+    var i = recs[r].first
+    while v != 0 and i < 2000 {
+        fill_members(nds[v].a, membs[i].first, deep - 1)
+        i += 1
+        v = nds[v].next
+    }
+}
+fn fill_members(head: Nid, first: 0..=2000, deep: Deep) decreases deep {
+    if deep == 0 { return }
+    var m = head
+    var i = first
+    while m != 0 and i < 2000 {
+        if membs[i].t == 0 {
+            membs[i].t = rtype(nds[m].a, deep - 1)
+            if tys[membs[i].t].k == Ty.Slice { say_error(303, m, "a slice []T cannot be stored: it only exists as a parameter", "") }
+        }
+        i += 1
+        m = nds[m].next
+    }
+}
+fn lay_members(first: 0..=2000, count: 0..=300, start: 0..=1, deep: Deep) -> Cells decreases deep {
+    if deep == 0 { return 1 }
+    var off: Cells = start
+    for i in first..first + count {
+        if i < 2000 {
+            membs[i].off = off
+            off = clamp(off + size_of(membs[i].t, deep - 1))
+        }
+    }
+    return off
+}
+fn find_member(t: Tid, s: Sym) -> 0..=2000 {
+    let r = rec_of(t)
+    if recs[r].t != t { return 2000 }
+    for i in recs[r].first..recs[r].first + recs[r].count { if i < 2000 { if membs[i].s == s { return i } } }
+    return 2000
+}
+// is `zero` a value of this type?
+fn zero_fits(t: Tid, deep: Deep) -> bool decreases deep {
+    if deep == 0 { return false }
+    let q = tys[t]
+    match q.k {
+        Ty.Int => return q.lo <= 0 and q.hi >= 0
+        Ty.Bool, Ty.F64, Ty.F32, Ty.Str, Ty.Opt => return true
+        Ty.Arr => return zero_fits(q.el, deep - 1)
+        Ty.Struct => {
+            let r = rec_of(t)
+            for i in recs[r].first..recs[r].first + recs[r].count { if i < 2000 { if not zero_fits(membs[i].t, deep - 1) { return false } } }
+            return true
+        }
+        Ty.Enum => {
+            let r = rec_of(t)
+            if recs[r].simple { return true }
+            let f = recs[r].first
+            if f < 2000 { for i in membs[f].first..membs[f].first + membs[f].count { if i < 2000 { if not zero_fits(membs[i].t, deep - 1) { return false } } } }
+            return true
+        }
+        else => return false
+    }
+}

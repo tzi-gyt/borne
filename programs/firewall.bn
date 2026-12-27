@@ -1,0 +1,25 @@
+// Firewall: refuses advertising and tracking sites,
+// before their name is even asked to the network.
+import "extension.bn"
+
+const REFUSED: [8]str = [
+    "doubleclick.net", "googlesyndication.com", "google-analytics.com",
+    "googletagmanager.com", "facebook.net", "adnxs.com",
+    "scorecardresearch.com", "criteo.com"]
+
+var asked: u64 = 0
+var blocked: u64 = 0
+
+fn on_connect(c: Connection) -> Verdict {
+    asked = clamp(asked + 1)
+    show(0, "sites requested", asked)
+    for name in REFUSED {
+        if is_site(c.site, name) {
+            blocked = clamp(blocked + 1)
+            show(1, "sites refused", blocked)
+            tell(c.site)
+            return Verdict.Block
+        }
+    }
+    return Verdict.Allow
+}

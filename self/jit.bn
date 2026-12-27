@@ -1,0 +1,2075 @@
+// Borne in Borne: x86-64 machine code. Each function of the checked program is translated to processor instructions.
+// The program stays confined: every array access is compared with the size of ITS memory, every call is counted,
+// and every rare instruction hands over to the machine of vm.bn, which shares exactly the same state.
+//
+// Registers: r12 = program memory, r13 = start of the frame, rbp = shared state.
+//   rsi rdi r8 r9: top of the evaluation stack; rbx r14 r15 r10 r11: most used variables; rax rcx rdx: scratch
+//   xmm1-5: float stack; xmm6-13: float variables; xmm0, xmm14, xmm15: scratch
+const HOT = 524288                         // straight-line code
+const JSIZE = 1048576                      // then rare exits, kept apart so they do not pollute the cache
+var jbuf: [JSIZE + 8192]u8 = zero          // two spare pages: the useful area starts on a page boundary
+type Jp = 0..=JSIZE
+// Limits of the produced code: the studio's, or the smaller ones of an extension (ext.bn)
+var jmid: Jp = HOT                         // start of the rare exits
+var jend: Jp = JSIZE
+var jcells: 0..=CELLS = CELLS
+var jcalls: 0..=CALLS = CALLS
+var jstack: 100..=STACK = STACK
+var jslow: [INSTS + 1]At = zero            // first line of the function left to the machine (0: none)
+var jskip: 0..4096 = 0                     // offset to the page boundary
+var jhot: Jp = 0
+var jcold: Jp = HOT
+var in_cold: bool = false
+var jlost: bool = false                    // area full, or an unplanned case: the function stays interpreted
+var jentry: [CODE + 1]u32 = zero           // entry from the machine (0: none)
+var jreturn: [40960]u32 = zero          // entry on return from a call
+var jdepth: [CODE + 1]u8 = zero            // height of the evaluation stack at that entry
+var jhead: [INSTS + 1]Jp = zero            // start of each function
+var jready: bool = false
+var jcount: 0..=INSTS = 0                  // translated functions
+var cur_jit: 0..INSTS = 0                  // function being translated
+const JMAXD = 20                           // tracked stack height
+
+// state shared with the produced code: 8-byte cells, addressed through rbp
+const J_BASE = 0
+const J_VST = 1
+const J_CALLS = 2
+const J_RET = 3
+const J_FN = 4                             // stack index of the start of the function
+const J_FNP = 5                            // the same, as an address
+const J_TOP = 6
+const J_CN = 7
+const J_INST = 8
+const J_FUEL = 9
+const J_PC = 10
+const J_SP = 11
+const J_AT = 12
+const J_FP = 13
+const J_GO = 14
+const J_MEM = 15
+const J_CONST = 16
+var jst: [512]u64 = zero
+
+// ---------------------------------------------------------------- writing bytes
+fn jb(c: u8) {
+    if in_cold {
+        if jcold < jend and jcold < JSIZE {
+            jbuf[jskip + jcold] = c
+            jcold += 1
+        } else { jlost = true }
+    } else {
+        if jhot + 64 < jmid and jhot < JSIZE {
+            jbuf[jskip + jhot] = c
+            jhot += 1
+        } else { jlost = true }
+    }
+}
+fn jnow() -> Jp { return if in_cold { jcold } else { jhot } }
+fn jd(v: i64) { for k in 0..4 { jb(wrap(v >> (k * 8), u8)) } }
+fn jq(v: i64) { for k in 0..8 { jb(wrap(v >> (k * 8), u8)) } }
+fn jset32(at_: Jp, v: i64) { for k in 0..4 { if at_ + k < JSIZE { jbuf[jskip + at_ + k] = wrap(v >> (k * 8), u8) } } }
+type R = 0..16
+const RAX = 0
+const RCX = 1
+const RDX = 2
+const RBX = 3
+const RBP = 5
+const RSI = 6
+const RDI = 7
+const R12 = 12
+const R13 = 13
+fn rex(w: bool, reg: R, index: R, base_: R) {
+    let c = 0x40 | (if w { 8 } else { 0 }) | (reg >> 3) << 2 | (index >> 3) << 1 | base_ >> 3
+    if c != 0x40 { jb(c) }
+}
+// op reg, rm between registers
+fn rr(w: bool, op: u8, reg: R, rm: R) {
+    rex(w, reg, 0, rm)
+    jb(op)
+    jb(0xC0 | (reg & 7) << 3 | rm & 7)
+}
+fn rr2(w: bool, prefix: u8, op: u8, reg: R, rm: R) {   // optional prefix, 0F, op
+    if prefix != 0 { jb(prefix) }
+    rex(w, reg, 0, rm)
+    jb(0x0F)
+    jb(op)
+    jb(0xC0 | (reg & 7) << 3 | rm & 7)
+}
+// [r12 + r13*8 + cell*8]: a cell of the frame
+fn frame_op(w: bool, prefix: u8, wide_op: bool, op: u8, reg: R, off: i64) {
+    if off >= insts[cur_jit].frame or off < 0 { jlost = true }        // never outside the frame
+    if prefix != 0 { jb(prefix) }
+    rex(w, reg, R13, R12)
+    if wide_op { jb(0x0F) }
+    jb(op)
+    jb(0x80 | (reg & 7) << 3 | 4)
+    jb(0xEC)
+    jd(clamp(off, 0..=200000) * 8)
+}
+// [r12 + index*8 + offset]: a cell of the program memory
+fn cell_op(op: u8, reg: R, index: R, disp: i32) {
+    rex(true, reg, index, R12)
+    jb(op)
+    jb((if disp == 0 { 0 } else { 0x80 }) | (reg & 7) << 3 | 4)
+    jb(0xC4 | (index & 7) << 3)
+    if disp != 0 { jd(disp) }
+}
+fn at_op(w: bool, op: u8, reg: R, base_: R, disp: i32) {       // [base + disp], base other than rsp and r12
+    rex(w, reg, 0, base_)
+    jb(op)
+    jb(0x80 | (reg & 7) << 3 | base_ & 7)
+    jd(disp)
+}
+fn st_load(reg: R, k: 0..32) { at_op(true, 0x8B, reg, RBP, k * 8) }
+fn st_store(k: 0..32, reg: R) { at_op(true, 0x89, reg, RBP, k * 8) }
+fn mov_rr(to: R, from: R) { if to != from { rr(true, 0x89, from, to) } }
+fn mov_imm(to: R, v: i64) {
+    if v == 0 { rr(false, 0x31, to, to) } else if 0 < v <= 0xFFFFFFFF {
+        rex(false, 0, 0, to)
+        jb(0xB8 | to & 7)
+        jd(v)
+    } else if -0x80000000 <= v < 0 {
+        rex(true, 0, 0, to)
+        jb(0xC7)
+        jb(0xC0 | to & 7)
+        jd(v)
+    } else {
+        rex(true, 0, 0, to)
+        jb(0xB8 | to & 7)
+        jq(v)
+    }
+}
+// operations with an immediate: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp
+fn alu_imm(k: 0..8, to: R, v: i32) {
+    rex(true, 0, 0, to)
+    if -128 <= v <= 127 {
+        jb(0x83)
+        jb(0xC0 | k << 3 | to & 7)
+        jb(wrap(v, u8))
+    } else {
+        jb(0x81)
+        jb(0xC0 | k << 3 | to & 7)
+        jd(v)
+    }
+}
+fn shift_imm(k: 0..8, to: R, n: 0..64) {   // 4 shl, 5 shr, 7 sar
+    rex(true, 0, 0, to)
+    jb(0xC1)
+    jb(0xC0 | k << 3 | to & 7)
+    jb(n)
+}
+fn lea(to: R, base_: R, disp: i32) { at_op(true, 0x8D, to, base_, disp) }
+// jumps: processor conditions
+const C_B = 2                              // <  unsigned
+const C_AE = 3
+const C_E = 4
+const C_NE = 5
+const C_BE = 6
+const C_A = 7
+const C_S = 8
+const C_P = 10
+const C_NP = 11
+const C_L = 12
+const C_GE = 13
+const C_LE = 14
+const C_G = 15
+const C_O = 0
+fn jcc(c: 0..16) -> Jp {                   // returns the place of the displacement to fill in
+    jb(0x0F)
+    jb(0x80 | c)
+    jd(0)
+    return clamp(jnow() - 4)
+}
+fn jmp_() -> Jp {
+    jb(0xE9)
+    jd(0)
+    return clamp(jnow() - 4)
+}
+fn land(hole: Jp, target: Jp) { jset32(hole, target - hole - 4) }
+
+// ---------------------------------------------------------------- evaluation stack tracked at translation time
+enum Ek { Const, Reg, Xmm, Local, XLocal, Addr, Mem }
+enum Cl { Nat, Int, Uns, Wide }            // fits i64 and not negative; fits i64; fits u64; more than 64 bits, in memory only
+struct En { k: Ek, v: i64, r: R, c: Cl }
+var ents: [JMAXD]En = zero
+var en_n: 0..=JMAXD = 0
+var prior: [JMAXD]En = zero               // the stack as it was before the current instruction
+var prior_n: 0..=JMAXD = 0
+var taken_r: u32 = 0                          // general registers already used by the stack (bits)
+var xpool: u32 = 0
+const SLOTS: [4]R = [RSI, RDI, 8, 9]
+const LREGS: [5]R = [RBX, 14, 15, 10, 11]
+var jcode_at: At = 0                       // current source line
+var jpc: 0..=CODE = 0
+
+// variables kept in a register
+struct Loc_ { off: Cells, r: R, x: bool }
+var locs_: [13]Loc_ = zero
+var loc_n_: 0..=13 = 0
+fn local_of(off: i64) -> 0..=13 {
+    for k in 0..loc_n_ { if locs_[k].off == off { return k } }
+    return 13
+}
+fn vst_disp(k: 0..=JMAXD) -> 0..=16 * JMAXD { return k * 16 }
+
+// Writes entry e into cell k of the machine stack (128 bits), disturbing nothing. rax is the scratch register.
+fn put_entry(e: En, k: 0..JMAXD) {
+    var r: R = RAX
+    match e.k {
+        Ek.Mem => return
+        Ek.Const => mov_imm(RAX, e.v)
+        Ek.Reg, Ek.Local => r = e.r
+        Ek.Xmm, Ek.XLocal => rr2(true, 0x66, 0x7E, e.r, RAX)
+        Ek.Addr => lea(RAX, R13, clamp(e.v))
+    }
+    st_load(RDX, J_FNP)
+    at_op(true, 0x89, r, RDX, vst_disp(k))
+    if e.c == Cl.Int {
+        mov_rr(RAX, r)
+        shift_imm(7, RAX, 63)
+    } else { mov_imm(RAX, 0) }
+    at_op(true, 0x89, RAX, RDX, vst_disp(k) + 8)
+}
+fn drop_reg(e: En) {
+    if e.k == Ek.Reg { taken_r = taken_r & ~(1 << e.r) & 0xFFFF }
+    if e.k == Ek.Xmm { xpool = xpool & ~(1 << e.r) & 0xFFFF }
+}
+fn spill(k: 0..JMAXD) {                    // frees the register of entry k
+    let e = ents[k]
+    if e.k == Ek.Mem { return }
+    put_entry_keep(e, k)
+    drop_reg(e)
+    ents[k].k = Ek.Mem
+    if k < prior_n { prior[k].k = Ek.Mem }
+}
+// like put_entry, but in straight-line code: rax and rdx may be used by the current operation
+fn put_entry_keep(e: En, k: 0..JMAXD) {
+    jb(0x50)                               // push rax
+    jb(0x52)                               // push rdx
+    put_entry(e, k)
+    jb(0x5A)
+    jb(0x58)
+}
+fn take_reg() -> R {
+    for r in SLOTS { if taken_r >> r & 1 == 0 {
+        taken_r = taken_r | 1 << r
+        return r
+    } }
+    for k in 0..en_n { if ents[k].k == Ek.Reg {
+        let r = ents[k].r
+        spill(k)
+        taken_r = taken_r | 1 << r
+        return r
+    } }
+    jlost = true
+    return RSI
+}
+fn take_slot(k: 0..=JMAXD) -> R {          // preferably the register assigned to this height
+    if k < 4 { let r = SLOTS[k]
+        if taken_r >> r & 1 == 0 {
+            taken_r = taken_r | 1 << r
+            return r
+        } }
+    return take_reg()
+}
+fn take_xmm() -> R {
+    for r in 1..6 { if xpool >> r & 1 == 0 {
+        xpool = xpool | 1 << r
+        return r
+    } }
+    for k in 0..en_n { if ents[k].k == Ek.Xmm {
+        let r = ents[k].r
+        spill(k)
+        xpool = xpool | 1 << r
+        return r
+    } }
+    jlost = true
+    return 1
+}
+fn push_en(e: En) {
+    if en_n < JMAXD {
+        ents[en_n] = e
+        en_n += 1
+    } else { jlost = true }
+}
+fn push_reg(r: R, c: Cl) { push_en(En(k: Ek.Reg, v: 0, r: r, c: c)) }
+fn push_xmm(r: R) { push_en(En(k: Ek.Xmm, v: 0, r: r, c: Cl.Uns)) }
+// Pops the top. An entry in memory is loaded into a register taken for it.
+fn pop_en() -> En {
+    if en_n == 0 {
+        jlost = true
+        return En(k: Ek.Const, v: 0, r: 0, c: Cl.Nat)
+    }
+    en_n -= 1
+    var e = ents[en_n]
+    if e.k == Ek.Mem {
+        let r = take_slot(en_n)
+        st_load(r, J_FNP)
+        at_op(true, 0x8B, r, r, vst_disp(en_n))
+        e.k = Ek.Reg
+        e.r = r
+    }
+    return e
+}
+// Value in a general register, read only. Free it with drop_reg(returned).
+fn in_reg(e: En) -> En {
+    if e.k == Ek.Reg or e.k == Ek.Local { return e }
+    var o = e
+    let r = take_slot(en_n)
+    match e.k {
+        Ek.Const => mov_imm(r, e.v)
+        Ek.Xmm, Ek.XLocal => rr2(true, 0x66, 0x7E, e.r, r)
+        Ek.Addr => lea(r, R13, clamp(e.v))
+        else => { }
+    }
+    drop_reg(e)
+    o.k = Ek.Reg
+    o.r = r
+    return o
+}
+// Value in a register the operation may modify.
+fn owned(e: En) -> R {
+    if e.k == Ek.Local {
+        let r = take_slot(en_n)
+        mov_rr(r, e.r)
+        return r
+    }
+    return in_reg(e).r
+}
+fn in_xmm(e: En) -> En {                   // read only
+    if e.k == Ek.Xmm or e.k == Ek.XLocal { return e }
+    let x = take_xmm()
+    if e.k == Ek.Const {
+        if e.v == 0 { rr2(false, 0x66, 0xEF, x, x) } else {
+            mov_imm(RAX, e.v)
+            rr2(true, 0x66, 0x6E, x, RAX)
+        }
+    } else {
+        let g = in_reg(e)
+        rr2(true, 0x66, 0x6E, x, g.r)
+        drop_reg(g)
+    }
+    return En(k: Ek.Xmm, v: 0, r: x, c: Cl.Uns)
+}
+fn owned_xmm(e: En) -> R {
+    if e.k == Ek.XLocal {
+        let x = take_xmm()
+        rr2(false, 0, 0x28, x, e.r)        // movaps
+        return x
+    }
+    return in_xmm(e).r
+}
+fn small_const(e: En) -> bool { return e.k == Ek.Const and -0x80000000 <= e.v <= 0x7FFFFFFF }
+
+// ---------------------------------------------------------------- exits to the machine of vm.bn
+var fn_exit: Jp = 0                        // stores the variables of the function, then leaves
+var raw_exit: Jp = 0
+// Rare path: restores the full state of the machine and hands over at instruction pc.
+fn leave_code(pc: 0..=CODE) {
+    for k in 0..en_n { put_entry(ents[k], k) }
+    mov_imm(RAX, pc)
+    mov_imm(RCX, en_n)
+    mov_imm(RDX, jcode_at)
+    land(jmp_(), fn_exit)
+}
+// Hands over before the current instruction if condition c holds. The stack must be the one before the instruction.
+fn bail(c: 0..16) {
+    let hole = jcc(c)
+    in_cold = true
+    land(hole, jnow())
+    leave_code(jpc)
+    in_cold = false
+}
+fn snapshot() {
+    prior = ents
+    prior_n = en_n
+}
+// Exit from the middle of an instruction that has modified nothing yet (its operands are intact).
+fn bail_before(c: 0..16) {
+    let now_ = ents
+    let n = en_n
+    ents = prior
+    en_n = prior_n
+    bail(c)
+    ents = now_
+    en_n = n
+}
+// Failure planned by `else` (label l) if c holds; without else, the machine reports the error.
+fn fail_if(c: 0..16, l: u16) {
+    if l == 0 or l > CODE {
+        bail_before(c)
+        return
+    }
+    let hole = jcc(c)
+    in_cold = true
+    land(hole, jnow())
+    let keep_ = cut_depth(l)
+    if keep_ > prior_n { jlost = true } else {
+        for k in 0..min(keep_, 4) { if prior[k].c == Cl.Wide { jlost = true } }
+        let now_ = ents
+        let n = en_n
+        let p = taken_r
+        let x = xpool
+        ents = prior
+        en_n = keep_
+        for k in 0..keep_ { put_entry(ents[k], k) }
+        for k in 0..min(keep_, 4) {        // shape expected at the label
+            st_load(SLOTS[k], J_FNP)
+            at_op(true, 0x8B, SLOTS[k], SLOTS[k], vst_disp(k))
+        }
+        note_label(l, keep_)
+        jump_label(l)
+        ents = now_
+        en_n = n
+        taken_r = p
+        xpool = x
+    }
+    in_cold = false
+}
+
+// ---------------------------------------------------------------- labels
+struct Lb { target: bool, seen: bool, n: 0..=JMAXD, cls: u64, at: Jp, level: 0..=6 }
+var lbs: [CODE + 1]Lb = zero
+struct Hole { at: Jp, pc: 0..=CODE }
+const HOLES = 12000
+var holes: [HOLES]Hole = zero
+var hole_n: 0..=HOLES = 0
+var mark_off: [40]Cells = zero             // Mark: frame cell -> height
+var mark_d: [40]0..=JMAXD = zero
+var mark_n_: 0..=40 = 0
+fn mark_find(off: Cells) -> 0..=JMAXD {
+    for k in reversed 0..mark_n_ { if mark_off[k] == off { return mark_d[k] } }
+    jlost = true
+    return 0
+}
+fn cut_depth(l: u16) -> 0..=JMAXD {
+    if l < CODE { if code[l].op == B.Cut { return mark_find(code[l].a) } }
+    jlost = true
+    return 0
+}
+fn pack_classes(n: 0..=JMAXD) -> u64 {
+    var c: u64 = 0
+    for k in 0..n { c = c | ents[k].c.index << (k * 2) }
+    return c
+}
+fn note_label(l: 0..=CODE, n: 0..=JMAXD) {
+    let c = pack_classes(n)
+    if not lbs[l].seen {
+        lbs[l].seen = true
+        lbs[l].n = n
+        lbs[l].cls = c
+        return
+    }
+    if lbs[l].n != n {
+        jlost = true
+        return
+    }
+    for k in 0..n {                        // union: not negative < signed; not negative < unsigned; signed and unsigned: refused
+        let a = lbs[l].cls >> (k * 2) & 3
+        let b = c >> (k * 2) & 3
+        if a == b or b == 0 and a != 3 { continue }
+        if a == 0 and b != 3 and lbs[l].at == 0 { lbs[l].cls = lbs[l].cls | b << (k * 2) } else { jlost = true }
+    }
+}
+fn jump_label(l: 0..=CODE) {
+    let hole = jmp_()
+    if lbs[l].at != 0 { land(hole, lbs[l].at) } else { add_hole(hole, l) }
+}
+fn add_hole(at_: Jp, l: 0..=CODE) {
+    if hole_n < HOLES {
+        holes[hole_n] = Hole(at: at_, pc: l)
+        hole_n += 1
+    } else { jlost = true }
+}
+// Puts each entry in its assigned place: the first four in registers, the others in memory.
+fn settle_stack() {
+    var good = true
+    for k in 0..en_n {
+        if k < 4 { if ents[k].k != Ek.Reg or ents[k].r != SLOTS[k] { good = false } } else if ents[k].k != Ek.Mem { good = false }
+    }
+    for k in 0..min(en_n, 4) { if ents[k].c == Cl.Wide { jlost = true } }
+    if good { return }
+    if en_n == 1 {
+        let e = ents[0]
+        if e.k != Ek.Mem {
+            match e.k {
+                Ek.Const => mov_imm(RSI, e.v)
+                Ek.Reg, Ek.Local => mov_rr(RSI, e.r)
+                Ek.Xmm, Ek.XLocal => rr2(true, 0x66, 0x7E, e.r, RSI)
+                Ek.Addr => lea(RSI, R13, clamp(e.v))
+                else => { }
+            }
+            drop_reg(e)
+            taken_r = 1 << RSI
+            ents[0].k = Ek.Reg
+            ents[0].r = RSI
+            return
+        }
+    }
+    for k in 0..en_n { if ents[k].k != Ek.Mem {
+        put_entry_keep(ents[k], k)
+        drop_reg(ents[k])
+        ents[k].k = Ek.Mem
+    } }
+    taken_r = 0
+    for k in 0..min(en_n, 4) {
+        st_load(SLOTS[k], J_FNP)
+        at_op(true, 0x8B, SLOTS[k], SLOTS[k], vst_disp(k))
+        taken_r = taken_r | 1 << SLOTS[k]
+        ents[k].k = Ek.Reg
+        ents[k].r = SLOTS[k]
+    }
+}
+fn load_locals() {
+    for l in locs_[0..loc_n_] { if l.x { frame_op(false, 0xF3, true, 0x7E, l.r, clamp(l.off)) } else { frame_op(true, 0, false, 0x8B, l.r, clamp(l.off)) } }
+}
+fn save_locals() {
+    for l in locs_[0..loc_n_] { if l.x { frame_op(false, 0x66, true, 0xD6, l.r, clamp(l.off)) } else { frame_op(true, 0, false, 0x89, l.r, clamp(l.off)) } }
+}
+// Entry from the machine at instruction pc; canon: stack in assigned registers, otherwise all in memory.
+fn make_entry(pc: 0..=CODE, target: Jp, canon: bool) {
+    in_cold = true
+    jentry[pc] = jnow()
+    jdepth[pc] = en_n
+    load_locals()
+    if canon { for k in 0..min(en_n, 4) {
+        st_load(SLOTS[k], J_FNP)
+        at_op(true, 0x8B, SLOTS[k], SLOTS[k], vst_disp(k))
+    } }
+    land(jmp_(), target)
+    in_cold = false
+}
+
+// ---------------------------------------------------------------- choice of the variables kept in registers
+var heat: [600]u32 = zero                  // use of the first 600 cells of the frame
+var banned: [600]bool = zero
+var isfloat: [600]0..4 = zero              // 1: float seen, 2: integer seen
+fn touch(off: u32, f: i64, level: 0..=6) {
+    if off < 600 {
+        heat[off] = clamp(heat[off] + (1 << (level * 3)))
+        isfloat[off] = isfloat[off] | if f & 8 != 0 { 1 } else { 2 }
+    }
+}
+fn ban(off: i64) { if 0 <= off < 600 { banned[off] = true } }
+fn choose_locals(i: 0..INSTS, from: 0..=CODE, to: 0..=CODE) {
+    for k in 0..600 {
+        heat[k] = 0
+        banned[k] = false
+        isfloat[k] = 0
+    }
+    // loop depth: each backward jump heats what it spans
+    for k in from..to { if code[k].c != 0 and code[k].c <= k { for j in code[k].c..=k { if j <= CODE { lbs[j].level = clamp(lbs[j].level + 1) } } } }
+    for k in from..to {
+        let q = code[k]
+        match q.op {
+            B.LdF, B.LdFs, B.StF => touch(q.a, q.b, lbs[k].level)
+            B.Bump => touch(q.a, 0, lbs[k].level)
+            B.Lea, B.Mark, B.Cut => ban(q.a)
+            B.RetAgg => ban(0)
+            else => { }
+        }
+    }
+    for w_ in wides[0..wide_n] { if w_.inst == i { for k in w_.off..w_.off + w_.n {
+        if k >= 600 { break }
+        ban(clamp(k))
+    } } }
+    loc_n_ = 0
+    if wides_lost { return }
+    var g: 0..=5 = 0
+    var x: 0..=8 = 0
+    for _ in 0..13 {
+        var best: 0..=600 = 600
+        for k in 0..600 { if not banned[k] and heat[k] > 1 and (best == 600 or heat[k] > heat[min(best, 599)]) {
+            if (if isfloat[k] == 1 { x < 8 } else { g < 5 }) { best = k }
+        } }
+        if best == 600 or loc_n_ >= 13 { return }
+        heat[best] = 0
+        if isfloat[best] == 1 {
+            if x < 8 {
+                locs_[loc_n_] = Loc_(off: best, r: 6 + x, x: true)
+                x += 1
+            }
+        } else if g < 5 {
+            locs_[loc_n_] = Loc_(off: best, r: LREGS[g], x: false)
+            g += 1
+        }
+        loc_n_ += 1
+    }
+}
+
+// ---------------------------------------------------------------- translation
+fn class_of(f: i64) -> Cl { return if f & 16 != 0 and f & 1 != 0 { Cl.Nat } else if f & 1 != 0 { Cl.Int } else { Cl.Uns } }
+// The machine will run this instruction; we resume right after. res: results left on the stack, lost: operands taken.
+fn slow(taken: 0..=5, res: 0..=2, f: i64) {
+    let c = if f & 8 != 0 { Cl.Uns } else if f & 3 == 0 { Cl.Wide } else { class_of(f) }
+    leave_code_here()
+    taken_r = 0
+    xpool = 0
+    if taken > en_n {
+        jlost = true
+        return
+    }
+    en_n = clamp(en_n - taken)
+    for k in 0..en_n { ents[k].k = Ek.Mem }
+    for _ in 0..res { push_en(En(k: Ek.Mem, v: 0, r: 0, c: c)) }
+    if jpc < CODE { make_entry(jpc + 1, jhot, false) }
+}
+fn leave_code_here() {
+    if jslow[cur_jit] == 0 { jslow[cur_jit] = max(jcode_at, 1) }
+    leave_code(jpc)
+}
+fn check_cell(r: R) {                      // is cell r inside the program memory?
+    alu_imm(7, r, jcells)
+    bail_before(C_AE)
+}
+fn check_cell_at(r: R, disp: i32) {        // r + disp, without modifying r
+    if disp == 0 { check_cell(r) } else {
+        lea(RAX, r, disp)
+        alu_imm(7, RAX, jcells)
+        bail_before(C_AE)
+    }
+}
+fn addr_static(e: En, n: i64) -> bool {    // address known in advance and valid for n cells
+    return e.k == Ek.Const and data_low <= e.v and e.v + n <= jcells and 0 <= n <= CELLS
+}
+fn mem_abs(op: u8, reg: R, cell_: i64) {   // [r12 + constant]
+    rex(true, reg, 0, R12)
+    jb(op)
+    jb(0x80 | (reg & 7) << 3 | 4)
+    jb(0x24)
+    jd(clamp(cell_, 0..=CELLS) * 8)
+}
+// Loads cell e + disp into a fresh register; e was already checked for this access.
+fn load_cell(e: En, disp: 0..=CELLS) -> R {
+    let r = take_slot(en_n)
+    match e.k {
+        Ek.Const => mem_abs(0x8B, r, clamp(e.v, 0..=CELLS) + disp)
+        Ek.Addr => frame_op(true, 0, false, 0x8B, r, clamp(e.v, 0..=CELLS) + disp)
+        else => cell_op(0x8B, r, e.r, disp * 8)
+    }
+    return r
+}
+fn store_cell(e: En, disp: 0..=CELLS, r: R) {
+    match e.k {
+        Ek.Const => mem_abs(0x89, r, clamp(e.v, 0..=CELLS) + disp)
+        Ek.Addr => frame_op(true, 0, false, 0x89, r, clamp(e.v, 0..=CELLS) + disp)
+        else => cell_op(0x89, r, e.r, disp * 8)
+    }
+}
+// Makes the address usable: valid constant, frame cell, or register checked for n cells.
+fn address(e0: En, n: 0..=CELLS, write_: bool) -> En {
+    if e0.k == Ek.Addr {
+        if e0.v < 0 or e0.v > CELLS or clamp(e0.v, 0..=CELLS) + n > insts[cur_jit].frame { jlost = true }
+        return e0
+    }
+    if addr_static(e0, n) { return e0 }
+    let e = in_reg(e0)
+    if write_ {                            // neither the constants at the start, nor outside memory
+        lea(RAX, e.r, -data_low)
+        alu_imm(7, RAX, clamp(max(jcells - data_low - n + 1, 0)))
+    } else { alu_imm(7, e.r, clamp(max(jcells - n + 1, 0))) }
+    bail_before(C_AE)
+    return e
+}
+fn times_size(r: R, n: u32) {              // r *= n
+    if n == 1 { return }
+    if n > 0 and n & (n - 1) == 0 and n < 0x80000000 { shift_imm(4, r, clamp(ctz(n))) } else {
+        rex(true, r, 0, r)
+        jb(0x69)
+        jb(0xC0 | (r & 7) << 3 | r & 7)
+        jd(n & 0x7FFFFFFF)
+        if n > 0x7FFFFFFF { jlost = true }
+    }
+}
+// base + k * size, where base is an address
+fn element(base_: En, k: En, size: u32) {
+    if k.k == Ek.Const and 0 <= k.v <= CELLS and size <= CELLS {
+        let d = k.v * size
+        if base_.k == Ek.Const or base_.k == Ek.Addr {
+            if 0 <= base_.v <= CELLS and d <= 100000 {
+                push_en(En(k: base_.k, v: base_.v + d, r: 0, c: Cl.Nat))
+                return
+            }
+        }
+    }
+    let r = owned(k)
+    times_size(r, size)
+    match base_.k {
+        Ek.Const => { if base_.v != 0 { alu_imm(0, r, clamp(base_.v)) } }
+        Ek.Addr => {
+            rr(true, 0x01, R13, r)
+            if base_.v != 0 { alu_imm(0, r, clamp(base_.v)) }
+        }
+        else => {
+            let b = in_reg(base_)
+            rr(true, 0x01, b.r, r)
+            drop_reg(b)
+        }
+    }
+    push_reg(r, Cl.Nat)
+}
+fn commutes(op: B) -> bool { return op == B.Add or op == B.And or op == B.Or or op == B.Xor or op == B.Mul or op == B.MulW }
+fn wraps_next(pc: 0..=CODE) -> bool {      // the result is only used modulo 2^64
+    var depth: 0..=20 = 0
+    for k in 1..12 {
+        let p = pc + k
+        if p >= CODE { return false }
+        if lbs[p].target { return false }
+        match code[p].op {
+            B.WrapU, B.WrapS => { if depth == 0 { return code[p].a <= 64 } }
+            B.Push, B.PushN, B.LdF, B.LdFs => depth = clamp(depth + 1)
+            B.Add, B.Sub, B.Mul, B.MulW, B.And, B.Or, B.Xor => { if depth > 0 { depth -= 1 } }
+            else => return false
+        }
+        if depth > 3 { return false }
+    }
+    return false
+}
+fn arith(op: B, f: i64) {
+    let b = pop_en()
+    let a = pop_en()
+    let c = class_of(f)
+    if a.k == Ek.Const and b.k != Ek.Const and commutes(op) {
+        arith2(op, b, a, c)
+        return
+    }
+    arith2(op, a, b, c)
+}
+fn arith2(op: B, a: En, b: En, c: Cl) {
+    if op == B.Mul or op == B.MulW {
+        if small_const(b) {
+            if b.v > 0 and b.v & (b.v - 1) == 0 {
+                let r = owned(a)
+                shift_imm(4, r, clamp(ctz(b.v)))
+                push_reg(r, c)
+                return
+            }
+            let q = in_reg(a)
+            var r = q.r
+            if q.k == Ek.Local { r = take_slot(en_n) }
+            rex(true, r, 0, q.r)
+            jb(0x69)
+            jb(0xC0 | (r & 7) << 3 | q.r & 7)
+            jd(b.v)
+            push_reg(r, c)
+            return
+        }
+        let r = owned(a)
+        let q = in_reg(b)
+        rr2(true, 0, 0xAF, r, q.r)
+        drop_reg(q)
+        push_reg(r, c)
+        return
+    }
+    let k: 0..8 = match op {
+        B.Add => 0
+        B.Or => 1
+        B.And => 4
+        B.Sub => 5
+        else => 6
+    }
+    let r = owned(a)
+    if small_const(b) { alu_imm(k, r, clamp(b.v)) } else {
+        let q = in_reg(b)
+        rr(true, k * 8 + 1, q.r, r)
+        drop_reg(q)
+    }
+    push_reg(r, c)
+}
+// Sum or difference of two u64, bounded right after by a non-negative type: the carry is enough.
+fn clamped_sum(op: B, t: Tid) -> bool {
+    if en_n < 2 { return false }
+    if ents[en_n - 1].c == Cl.Int or ents[en_n - 2].c == Cl.Int or tys[t].lo != 0 or tys[t].hi > 0xFFFFFFFFFFFFFFFF { return false }
+    let b = in_reg(pop_en())
+    let a = owned(pop_en())
+    rr(true, if op == B.Add { 0x01 } else { 0x29 }, b.r, a)
+    drop_reg(b)
+    if op == B.Add {
+        rr(true, 0x19, RAX, RAX)           // sbb rax, rax: all ones if there is a carry
+        rr(true, 0x09, RAX, a)
+    } else {
+        mov_flagless_zero(RAX)
+        rr2(true, 0, 0x42, a, RAX)         // cmovb
+    }
+    cap_high(a, tys[t].hi)
+    push_reg(a, if tys[t].hi > 0x7FFFFFFFFFFFFFFF { Cl.Uns } else { Cl.Nat })
+    return true
+}
+fn mov_flagless_zero(r: R) {               // mov r, 0 without touching the flags
+    rex(false, 0, 0, r)
+    jb(0xB8 | r & 7)
+    jd(0)
+}
+fn cap_high(r: R, hi: i128) {              // r = min(r, hi), unsigned
+    if hi >= 0xFFFFFFFFFFFFFFFF { return }
+    mov_imm(RAX, clamp(hi))
+    rr(true, 0x39, RAX, r)
+    rr2(true, 0, 0x47, r, RAX)             // cmova
+}
+fn clamp_to(t: Tid, f: i64) {
+    let lo = tys[t].lo
+    let hi = tys[t].hi
+    let e = pop_en()
+    let r = owned(e)
+    if f & 1 != 0 {
+        if lo > -0x8000000000000000 {
+            if lo == 0 {
+                mov_imm(RAX, 0)
+                rr(true, 0x85, r, r)
+                rr2(true, 0, 0x48, r, RAX) // cmovs
+            } else {
+                mov_imm(RAX, clamp(lo))
+                rr(true, 0x39, RAX, r)
+                rr2(true, 0, 0x4C, r, RAX) // cmovl
+            }
+        }
+        if hi < 0x7FFFFFFFFFFFFFFF {
+            mov_imm(RAX, clamp(hi))
+            rr(true, 0x39, RAX, r)
+            rr2(true, 0, 0x4F, r, RAX)     // cmovg
+        }
+    } else { cap_high(r, hi) }
+    push_reg(r, if lo < 0 and f & 1 != 0 { Cl.Int } else if hi > 0x7FFFFFFFFFFFFFFF and f & 1 == 0 { Cl.Uns } else { Cl.Nat })
+}
+fn divide(op: B, f: i64, l: u16) {
+    let b = pop_en()
+    let a = pop_en()
+    if small_const(b) and f & 2 != 0 and b.v > 0 {     // known divisor, everything not negative
+        if b.v & (b.v - 1) == 0 {
+            let r = owned(a)
+            if op == B.Div { shift_imm(5, r, clamp(ctz(b.v))) } else { alu_imm(4, r, clamp(b.v - 1)) }
+            push_reg(r, if f & 1 != 0 or b.v > 1 { Cl.Nat } else { Cl.Uns })
+            return
+        }
+        if f & 4 != 0 {                    // exact quotient from the high half of the product
+            let r = owned(a)
+            let m = 0xFFFFFFFFFFFFFFFF / clamp(b.v, 1..=0xFFFFFFFF) + 1
+            mov_imm(RAX, wrap(m, i64))
+            rex(true, 0, 0, r)
+            jb(0xF7)
+            jb(0xE0 | r & 7)               // mul r
+            if op == B.Div { mov_rr(r, RDX) } else {
+                rex(true, RDX, 0, RDX)
+                jb(0x69)
+                jb(0xD2)
+                jd(b.v)
+                rr(true, 0x29, RDX, r)
+            }
+            push_reg(r, Cl.Nat)
+            return
+        }
+    }
+    let d = in_reg(b)
+    let n = in_reg(a)
+    if b.k != Ek.Const or b.v == 0 {
+        rr(true, 0x85, d.r, d.r)
+        fail_if(C_E, l)
+    }
+    if f & 2 != 0 {
+        mov_rr(RAX, n.r)
+        mov_rr(RDX, n.r)
+        rr(true, 0x09, d.r, RDX)
+        shift_imm(5, RDX, 32)
+        let big = jcc(C_NE)
+        rr(false, 0x31, RDX, RDX)          // everything fits 32 bits: short division
+        rex(false, 0, 0, d.r)
+        jb(0xF7)
+        jb(0xF0 | d.r & 7)
+        let done_ = jmp_()
+        land(big, jnow())
+        rr(false, 0x31, RDX, RDX)
+        rex(true, 0, 0, d.r)
+        jb(0xF7)
+        jb(0xF0 | d.r & 7)
+        land(done_, jnow())
+        drop_reg(d)
+        drop_reg(n)
+        let r = take_slot(en_n)
+        mov_rr(r, if op == B.Div { RAX } else { RDX })
+        push_reg(r, if f & 1 != 0 { Cl.Nat } else { Cl.Uns })
+        return
+    }
+    // signed: -1 apart (the processor would refuse minimum / -1), then rounding down
+    alu_imm(7, d.r, -1)
+    bail_before(C_E)
+    mov_rr(RAX, n.r)
+    jb(0x48)
+    jb(0x99)                               // cqo
+    rex(true, 0, 0, d.r)
+    jb(0xF7)
+    jb(0xF8 | d.r & 7)                     // idiv
+    rr(true, 0x85, RDX, RDX)
+    let exact = jcc(C_E)
+    mov_rr(RCX, RDX)
+    rr(true, 0x31, d.r, RCX)
+    let same_sign = jcc(11 - 2)            // jns
+    alu_imm(5, RAX, 1)
+    rr(true, 0x01, d.r, RDX)
+    land(same_sign, jnow())
+    land(exact, jnow())
+    drop_reg(d)
+    drop_reg(n)
+    let r = take_slot(en_n)
+    mov_rr(r, if op == B.Div { RAX } else { RDX })
+    push_reg(r, Cl.Int)
+}
+fn shift_op(op: B, f: i64) {
+    let b = pop_en()
+    let a = pop_en()
+    let signed_ = f & 2 == 0
+    if b.k == Ek.Const and 0 <= b.v < 64 {
+        let r = owned(a)
+        shift_imm(if op == B.Shl { 4 } else if signed_ { 7 } else { 5 }, r, clamp(b.v))
+        push_reg(r, class_of(f))
+        return
+    }
+    let q = in_reg(b)
+    let r = owned(a)
+    mov_rr(RCX, q.r)
+    if op == B.Shr {
+        alu_imm(7, RCX, 63)
+        bail_before(C_A)
+    }
+    drop_reg(q)
+    rex(true, 0, 0, r)
+    jb(0xD3)
+    jb((if op == B.Shl { 0xE0 } else if signed_ { 0xF8 } else { 0xE8 }) | r & 7)
+    push_reg(r, class_of(f))
+}
+fn cond_of(op: B, unsigned_: bool) -> 0..16 {
+    return match op {
+        B.Eq, B.NEq => C_E
+        B.Ne, B.NNe => C_NE
+        B.Lt, B.NLt => if unsigned_ { C_B } else { C_L }
+        B.Le, B.NLe => if unsigned_ { C_BE } else { C_LE }
+        B.Gt, B.NGt => if unsigned_ { C_A } else { C_G }
+        else => if unsigned_ { C_AE } else { C_GE }
+    }
+}
+fn swapped(op: B) -> B {
+    return match op {
+        B.Lt => B.Gt
+        B.Le => B.Ge
+        B.Gt => B.Lt
+        B.Ge => B.Le
+        B.NLt => B.NGt
+        B.NLe => B.NGe
+        B.NGt => B.NLt
+        B.NGe => B.NLe
+        else => op
+    }
+}
+// Compares the two top entries and returns the condition to test.
+fn compare_top(op0: B, f: i64) -> 0..16 {
+    var op = op0
+    var b = pop_en()
+    var a = pop_en()
+    if a.k == Ek.Const and b.k != Ek.Const {
+        let t = a
+        a = b
+        b = t
+        op = swapped(op)
+    }
+    let x = in_reg(a)
+    if small_const(b) {
+        if b.v == 0 { rr(true, 0x85, x.r, x.r) } else { alu_imm(7, x.r, clamp(b.v)) }
+    } else {
+        let y = in_reg(b)
+        rr(true, 0x39, y.r, x.r)
+        drop_reg(y)
+    }
+    drop_reg(x)
+    return cond_of(op, f & 1 == 0)
+}
+fn set_bool(c: 0..16) {                    // the flag becomes 0 or 1
+    let r = take_slot(en_n)
+    jb(0x0F)
+    jb(0x90 | c)
+    jb(0xC0)                               // setc al
+    rr2(false, 0, 0xB6, r, RAX)            // movzx
+    push_reg(r, Cl.Nat)
+}
+// Goes to label l if c holds. The operands were already popped; what remains of the stack is settled first.
+fn branch(c: 0..16, l: 0..=CODE) {
+    note_label(l, en_n)
+    if l <= jpc {                          // going back: the granted time decreases
+        let skip_ = jcc(c ^ 1)
+        back_edge(l)
+        land(skip_, jnow())
+        return
+    }
+    let hole = jcc(c)
+    add_hole(hole, l)
+}
+fn back_edge(l: 0..=CODE) {
+    at_op(false, 0x81, 5, RBP, J_FUEL * 8) // sub dword [fuel], cost
+    jd(max(jpc - l, 1))
+    let hole = jcc(C_S)
+    in_cold = true
+    land(hole, jnow())
+    leave_code(l)
+    in_cold = false
+    jump_label(l)
+}
+fn go_label(l: 0..=CODE) {
+    settle_stack()
+    note_label(l, en_n)
+    if l <= jpc { back_edge(l) } else { jump_label(l) }
+}
+fn cond_jump(op: B, f: i64, l: 0..=CODE, when: bool) {
+    if en_n > 2 {                          // the rest of the stack must be settled: keep the operands safe
+        let b = in_reg(pop_en())
+        let a = in_reg(pop_en())
+        jb(0x50 | 0)                       // reserves two native cells
+        jb(0x50 | 0)
+        rex(true, a.r, 0, 4)
+        jb(0x89)
+        jb(0x44 | (a.r & 7) << 3)
+        jb(0x24)
+        jb(8)
+        rex(true, b.r, 0, 4)
+        jb(0x89)
+        jb(0x04 | (b.r & 7) << 3)
+        jb(0x24)
+        drop_reg(a)
+        drop_reg(b)
+        settle_stack()
+        jb(0x59)                           // pop rcx = b
+        jb(0x58)                           // pop rax = a
+        rr(true, 0x39, RCX, RAX)
+        let c = cond_of(op, f & 1 == 0)
+        branch(if when { c } else { c ^ 1 }, l)
+        return
+    }
+    let c = compare_top(op, f)
+    branch(if when { c } else { c ^ 1 }, l)
+}
+fn float_cond(op: B, l: 0..=CODE, jump_: bool) {       // float comparison; NaN: everything is false, except !=
+    let rest = en_n > 2
+    var b = in_xmm(pop_en())
+    var a = in_xmm(pop_en())
+    if op == B.FLt or op == B.FLe {        // a < b becomes b > a: the `above` condition excludes NaN
+        let t = a
+        a = b
+        b = t
+    }
+    if rest and jump_ { settle_stack() }
+    rr2(false, 0x66, 0x2E, a.r, b.r)       // ucomisd
+    drop_reg(a)
+    drop_reg(b)
+    if jump_ {                             // jumps if the comparison is false
+        if op == B.FEq {
+            branch(C_NE, l)
+            branch(C_P, l)
+        } else if op == B.FNe {
+            let nan = jcc(C_P)
+            branch(C_E, l)
+            land(nan, jnow())
+        } else if op == B.FLt or op == B.FGt { branch(C_BE, l) } else { branch(C_B, l) }
+        return
+    }
+    if op == B.FEq or op == B.FNe {
+        let r = take_slot(en_n)
+        jb(0x0F)
+        jb(if op == B.FEq { 0x9B } else { 0x9A })
+        jb(0xC0)                           // setnp / setp al
+        jb(0x0F)
+        jb(if op == B.FEq { 0x94 } else { 0x95 })
+        jb(0xC2)                           // sete / setne dl
+        jb(if op == B.FEq { 0x20 } else { 0x08 })
+        jb(0xD0)                           // and / or al, dl
+        rr2(false, 0, 0xB6, r, RAX)
+        push_reg(r, Cl.Nat)
+    } else { set_bool(if op == B.FLt or op == B.FGt { C_A } else { C_AE }) }
+}
+fn float_arith(op: B) {
+    let b = in_xmm(pop_en())
+    let e = pop_en()
+    let a = owned_xmm(e)
+    match op {
+        B.FAdd => rr2(false, 0xF2, 0x58, a, b.r)
+        B.FSub => rr2(false, 0xF2, 0x5C, a, b.r)
+        B.FMul => rr2(false, 0xF2, 0x59, a, b.r)
+        B.FDiv => rr2(false, 0xF2, 0x5E, a, b.r)
+        B.FMin => rr2(false, 0xF2, 0x5D, a, b.r)       // a < b ? a : b, exactly the rule of Borne
+        else => rr2(false, 0xF2, 0x5F, a, b.r)
+    }
+    drop_reg(b)
+    push_xmm(a)
+}
+// Copies n cells from `from` to `to`, addresses checked, in registers.
+fn copy_cells(to: En, from: En, n: 0..=CELLS) {
+    if n <= 6 {                            // reading all before writing is not needed: the areas are disjoint or identical
+        for k in 0..n {
+            match from.k {
+                Ek.Const => mem_abs(0x8B, RAX, clamp(from.v, 0..=CELLS) + k)
+                Ek.Addr => frame_op(true, 0, false, 0x8B, RAX, clamp(from.v, 0..=CELLS) + k)
+                else => cell_op(0x8B, RAX, from.r, k * 8)
+            }
+            store_cell(to, k, RAX)
+        }
+        return
+    }
+    // rcx walks, rax carries, rdx and the native stack keep the starts
+    let f = in_reg(from)
+    let t = in_reg(to)
+    mov_imm(RCX, 0)
+    let again_ = jnow()
+    lea_sum(RDX, f.r, RCX)
+    cell_op(0x8B, RAX, RDX, 0)
+    lea_sum(RDX, t.r, RCX)
+    cell_op(0x89, RAX, RDX, 0)
+    alu_imm(0, RCX, 1)
+    alu_imm(7, RCX, n)
+    land(jcc(C_B), again_)
+    drop_reg(f)
+    drop_reg(t)
+}
+// Are two texts (address, length) equal? The operands stay intact until the last check.
+fn text_equal() {
+    let n = in_reg(pop_en())
+    let b = in_reg(pop_en())
+    let m = in_reg(pop_en())
+    let a = in_reg(pop_en())
+    rr(true, 0x39, n.r, m.r)
+    let other = jcc(C_NE)
+    let ends_: [2]En = [a, b]
+    for e in ends_ {                      // start then end of each text, inside the program memory
+        alu_imm(7, e.r, jcells)
+        bail_before(C_A)
+        alu_imm(7, n.r, jcells)
+        bail_before(C_A)
+        lea_sum(RAX, e.r, n.r)
+        alu_imm(7, RAX, jcells)
+        bail_before(C_A)
+    }
+    mov_rr(RCX, n.r)
+    let again_ = jnow()
+    rr(true, 0x85, RCX, RCX)
+    let same_ = jcc(C_E)
+    alu_imm(5, RCX, 1)
+    lea_sum(RDX, a.r, RCX)
+    cell_op(0x8B, RAX, RDX, 0)
+    lea_sum(RDX, b.r, RCX)
+    cell_op(0x3B, RAX, RDX, 0)             // cmp rax, [cell]
+    land(jcc(C_E), again_)
+    land(other, jnow())
+    mov_imm(RAX, 0)
+    let done = jmp_()
+    land(same_, jnow())
+    mov_imm(RAX, 1)
+    land(done, jnow())
+    drop_reg(n)
+    drop_reg(b)
+    drop_reg(m)
+    drop_reg(a)
+    let r = take_slot(en_n)
+    mov_rr(r, RAX)
+    push_reg(r, Cl.Nat)
+}
+fn lea_sum(to: R, a: R, b: R) {            // to = a + b
+    rex(true, to, b, a)
+    jb(0x8D)
+    jb(0x44 | (to & 7) << 3)
+    jb((b & 7) << 3 | a & 7)
+    jb(0)
+}
+// Areas that overlap without being equal are left to the machine.
+fn overlap_check(to: En, from: En, n: 0..=CELLS) {
+    if to.k != Ek.Reg and to.k != Ek.Local and from.k != Ek.Reg and from.k != Ek.Local { return }
+    if n < 2 { return }
+    var t = to
+    match to.k {
+        Ek.Const => mov_imm(RAX, to.v)
+        Ek.Addr => lea(RAX, R13, clamp(to.v))
+        else => mov_rr(RAX, t.r)
+    }
+    match from.k {
+        Ek.Const => alu_imm(5, RAX, clamp(from.v))
+        Ek.Addr => {
+            rr(true, 0x29, R13, RAX)
+            alu_imm(5, RAX, clamp(from.v))
+        }
+        else => rr(true, 0x29, from.r, RAX)
+    }
+    let same_ = jcc(C_E)
+    alu_imm(0, RAX, n - 1)                 // -(n-1) <= to - from <= n-1: overlap
+    alu_imm(7, RAX, clamp(2 * n - 1))
+    bail_before(C_B)
+    land(same_, jnow())
+}
+fn call_op(q0: u32, f: i64) {
+    let q = min(q0, INSTS - 1)
+    let n: 0..=12 = clamp(insts[q].args)
+    if insts[q].args > 12 or n > en_n or insts[q].frame > CELLS {
+        slow_call(q, f)
+        return
+    }
+    let frame_ = clamp(insts[q].frame, 0..=CELLS)
+    // enough room: calls, memory, evaluation stack
+    st_load(RCX, J_CN)
+    alu_imm(7, RCX, jcalls)
+    bail(C_AE)
+    st_load(RAX, J_TOP)
+    alu_imm(7, RAX, clamp(max(jcells - frame_ - 7, 0)))
+    bail(C_AE)
+    st_load(RDX, J_FN)
+    alu_imm(7, RDX, jstack - 2 * JMAXD - 4)
+    bail(C_AE)
+    let rest: 0..=JMAXD = clamp(en_n - n)
+    for k in 0..rest { if ents[k].k != Ek.Mem { put_entry_keep(ents[k], k) } }
+    for k in 0..n {                        // arguments: first cells of the new frame
+        let e = ents[clamp(rest + k, 0..JMAXD)]
+        var r: R = RDX
+        match e.k {
+            Ek.Const => mov_imm(RDX, e.v)
+            Ek.Reg, Ek.Local => r = e.r
+            Ek.Xmm, Ek.XLocal => rr2(true, 0x66, 0x7E, e.r, RDX)
+            Ek.Addr => lea(RDX, R13, clamp(e.v))
+            Ek.Mem => {
+                st_load(RDX, J_FNP)
+                at_op(true, 0x8B, RDX, RDX, vst_disp(clamp(rest + k)))
+            }
+        }
+        cell_op(0x89, r, RAX, k * 8)
+    }
+    save_locals()
+    // call record: return, frame, stack, function
+    st_load(RCX, J_CN)
+    mov_rr(RDX, RCX)
+    shift_imm(4, RDX, 5)
+    rex(true, RDX, 0, RBP)
+    jb(0x03)
+    jb(0x80 | 2 << 3 | 5)
+    jd(J_CALLS * 8)                        // add rdx, [records]
+    store_imm(RDX, 0, jpc + 1)
+    at_op(true, 0x89, R13, RDX, 8)
+    st_load(RSI, J_FN)
+    alu_imm(0, RSI, rest)
+    at_op(true, 0x89, RSI, RDX, 16)
+    store_imm(RDX, 24, cur_jit)
+    alu_imm(0, RCX, 1)
+    st_store(J_CN, RCX)
+    st_store(J_FN, RSI)
+    rex(true, 0, 0, RBP)
+    jb(0x81)
+    jb(0x80 | 5)
+    jd(J_FNP * 8)
+    jd(rest * 16)                          // add [stack], rest
+    mov_rr(R13, RAX)
+    alu_imm(0, RAX, frame_)
+    st_store(J_TOP, RAX)
+    at_op(false, 0x81, 5, RBP, J_FUEL * 8)
+    jd(8)
+    let late = jcc(C_S)
+    in_cold = true
+    land(late, jnow())
+    store_imm(RBP, J_INST * 8, q)
+    mov_imm(RAX, insts[q].entry)
+    mov_imm(RCX, 0)
+    mov_imm(RDX, jcode_at)
+    land(jmp_(), raw_exit)
+    in_cold = false
+    add_call(jmp_(), q)
+    after_call(rest, q, f)
+}
+fn store_imm(base_: R, disp: i32, v: i64) {            // mov qword [base + disp], v (32 bits)
+    rex(true, 0, 0, base_)
+    jb(0xC7)
+    jb(0x80 | base_ & 7)
+    jd(disp)
+    jd(v)
+}
+fn after_call(rest: 0..=JMAXD, q: 0..INSTS, f: i64) {
+    taken_r = 0
+    xpool = 0
+    en_n = rest
+    for k in 0..en_n { ents[k].k = Ek.Mem }
+    // return: the caller's evaluation stack takes its place again
+    if jpc < CODE { jreturn[jpc + 1] = jnow() }
+    if rest > 0 {
+        at_op(true, 0x81, 5, RBP, J_FN * 8)
+        jd(rest)
+        at_op(true, 0x81, 5, RBP, J_FNP * 8)
+        jd(rest * 16)
+    }
+    load_locals()
+    for _ in 0..insts[q].rets { push_en(En(k: Ek.Mem, v: 0, r: 0, c: if f & 8 != 0 { Cl.Uns } else { class_of(f) })) }
+    if jpc < CODE { make_entry(jpc + 1, jhot, false) }
+}
+fn slow_call(q: 0..INSTS, f: i64) {        // the machine makes the call; we resume on return
+    leave_code_here()
+    if insts[q].args > en_n {
+        jlost = true
+        return
+    }
+    after_call(clamp(en_n - insts[q].args), q, f)
+}
+struct CallFix { at: Jp, q: 0..INSTS }
+var call_fix: [6000]CallFix = zero
+var call_fix_n: 0..=6000 = 0
+fn add_call(at_: Jp, q: 0..INSTS) {
+    if call_fix_n < 6000 {
+        call_fix[call_fix_n] = CallFix(at: at_, q: q)
+        call_fix_n += 1
+    } else { jlost = true }
+}
+fn ret_op(n: 0..=2) {
+    if n > en_n {
+        jlost = true
+        return
+    }
+    let from: 0..=JMAXD = clamp(en_n - n)
+    for k in 0..n {
+        let e = ents[clamp(from + k, 0..JMAXD)]
+        if e.k == Ek.Mem {
+            if from > 0 {
+                st_load(RDX, J_FNP)
+                at_op(true, 0x8B, RAX, RDX, vst_disp(clamp(from + k)))
+                at_op(true, 0x89, RAX, RDX, vst_disp(k))
+                at_op(true, 0x8B, RAX, RDX, vst_disp(clamp(from + k)) + 8)
+                at_op(true, 0x89, RAX, RDX, vst_disp(k) + 8)
+            }
+        } else { put_entry(e, k) }
+    }
+    st_load(RCX, J_CN)
+    alu_imm(5, RCX, 1)
+    bail_empty(C_S)
+    st_store(J_CN, RCX)
+    shift_imm(4, RCX, 5)
+    rex(true, RCX, 0, RBP)
+    jb(0x03)
+    jb(0x80 | 1 << 3 | 5)
+    jd(J_CALLS * 8)
+    st_store(J_TOP, R13)
+    at_op(true, 0x8B, R13, RCX, 8)
+    at_op(true, 0x8B, RDX, RCX, 0)         // rdx: return instruction
+    mov_rr(RSI, RCX)                       // rsi: call record, if the return is not translated
+    st_load(RAX, J_RET)
+    rex(false, RAX, RDX, RAX)              // mov eax, [rax + rdx*4]
+    jb(0x8B)
+    jb(0x04)
+    jb(0x90)
+    rex(true, RAX, 0, RBP)
+    jb(0x03)
+    jb(0x80 | 5)
+    jd(J_BASE * 8)                         // add rax, [start of the code]
+    mov_imm(RCX, n)
+    jb(0xFF)
+    jb(0xE0)                               // jmp rax
+}
+fn bail_empty(c: 0..16) {                  // impossible return: the machine will notice
+    let hole = jcc(c)
+    in_cold = true
+    land(hole, jnow())
+    mov_imm(RAX, jpc)
+    mov_imm(RCX, 0)
+    mov_imm(RDX, jcode_at)
+    land(jmp_(), fn_exit)
+    in_cold = false
+}
+fn translate(q: Ins) -> bool {             // true if what follows is not reached in sequence
+    let f = q.b
+    match q.op {
+        B.Nop => { }
+        B.Line => jcode_at = clamp(q.a)
+        B.Push => push_en(En(k: Ek.Const, v: q.b, r: 0, c: if q.b < 0 { Cl.Int } else { Cl.Nat }))
+        B.PushN => {
+            let v = nums[q.a] else 0
+            if v < 0 or v > 0xFFFFFFFFFFFFFFFF { slow(0, 1, 0) } else { push_en(En(k: Ek.Const, v: wrap(v, i64), r: 0, c: if v > 0x7FFFFFFFFFFFFFFF { Cl.Uns } else { Cl.Nat })) }
+        }
+        B.Lea => push_en(En(k: Ek.Addr, v: q.a, r: 0, c: Cl.Nat))
+        B.LdF, B.LdFs => {
+            let c = if q.op == B.LdFs { Cl.Int } else if f & 1 != 0 { Cl.Nat } else { Cl.Uns }
+            let l = local_of(q.a)
+            if l < 13 { push_en(En(k: if locs_[l].x { Ek.XLocal } else { Ek.Local }, v: q.a, r: locs_[l].r, c: c)) } else if f & 8 != 0 {
+                let x = take_xmm()
+                frame_op(false, 0xF3, true, 0x7E, x, q.a)
+                push_xmm(x)
+            } else {
+                let r = take_slot(en_n)
+                frame_op(true, 0, false, 0x8B, r, q.a)
+                push_reg(r, c)
+            }
+        }
+        B.StF => {
+            let e = pop_en()
+            let l = local_of(q.a)
+            if l < 13 {
+                keep_old(locs_[l])
+                if locs_[l].x {
+                    let x = in_xmm(e)
+                    if x.r != locs_[l].r { rr2(false, 0, 0x28, locs_[l].r, x.r) }
+                    drop_reg(x)
+                } else if e.k == Ek.Const { mov_imm(locs_[l].r, e.v) } else if e.k == Ek.Addr { lea(locs_[l].r, R13, clamp(e.v)) } else {
+                    let r = in_reg(e)
+                    mov_rr(locs_[l].r, r.r)
+                    drop_reg(r)
+                }
+            } else if e.k == Ek.Xmm or e.k == Ek.XLocal {
+                frame_op(false, 0x66, true, 0xD6, e.r, q.a)
+                drop_reg(e)
+            } else {
+                let r = in_reg(e)
+                frame_op(true, 0, false, 0x89, r.r, q.a)
+                drop_reg(r)
+            }
+        }
+        B.Bump => {
+            let l = local_of(q.a)
+            if l < 13 {
+                keep_old(locs_[l])
+                alu_imm(0, locs_[l].r, clamp(q.b))
+            } else {
+                frame_op(true, 0, false, 0x81, 0, q.a)
+                jd(q.b)
+            }
+        }
+        B.Ld, B.Lds => {
+            let a = address(pop_en(), 1, false)
+            if f & 8 != 0 {
+                let x = take_xmm()
+                match a.k {
+                    Ek.Addr => frame_op(false, 0xF3, true, 0x7E, x, a.v)
+                    Ek.Const => {
+                        jb(0xF3)
+                        rex(false, x, 0, R12)
+                        jb(0x0F)
+                        jb(0x7E)
+                        jb(0x80 | (x & 7) << 3 | 4)
+                        jb(0x24)
+                        jd(clamp(a.v, 0..=CELLS) * 8)
+                    }
+                    else => {
+                        jb(0xF3)
+                        rex(false, x, a.r, R12)
+                        jb(0x0F)
+                        jb(0x7E)
+                        jb((x & 7) << 3 | 4)
+                        jb(0xC4 | (a.r & 7) << 3)
+                    }
+                }
+                drop_reg(a)
+                push_xmm(x)
+            } else {
+                let c = if q.op == B.Lds { Cl.Int } else if f & 1 != 0 { Cl.Nat } else { Cl.Uns }
+                if a.k == Ek.Reg {         // the register of the address receives the value
+                    cell_op(0x8B, a.r, a.r, 0)
+                    push_reg(a.r, c)
+                } else { push_reg(load_cell(a, 0), c) }
+            }
+        }
+        B.St => {
+            let a = address(pop_en(), 1, true)
+            let v = in_reg(pop_en())
+            store_cell(a, 0, v.r)
+            drop_reg(a)
+            drop_reg(v)
+        }
+        B.Ld2 => {
+            let a = address(pop_en(), 2, false)
+            let x = load_cell(a, 0)
+            let y = load_cell(a, 1)
+            drop_reg(a)
+            push_reg(x, Cl.Nat)
+            push_reg(y, Cl.Nat)
+        }
+        B.St2 => {
+            let a = address(pop_en(), 2, true)
+            let n = in_reg(pop_en())
+            store_cell(a, 1, n.r)
+            drop_reg(n)
+            let v = in_reg(pop_en())
+            store_cell(a, 0, v.r)
+            drop_reg(v)
+            drop_reg(a)
+        }
+        B.AddK => {
+            let e = pop_en()
+            if e.k == Ek.Addr and 0 <= e.v + q.b <= 200000 { push_en(En(k: Ek.Addr, v: e.v + q.b, r: 0, c: Cl.Nat)) } else if e.k == Ek.Const and e.c == Cl.Nat and e.v < 0x100000000 and 0 <= q.b < 0x100000000 { push_en(En(k: Ek.Const, v: e.v + q.b, r: 0, c: Cl.Nat)) } else if q.b < 0 or q.b > 0x7FFFFFFF or e.c == Cl.Uns { jlost = true } else if e.c == Cl.Int {
+                let r = in_reg(e)
+                lea(RAX, r.r, clamp(q.b))
+                rr(true, 0x39, r.r, RAX)   // overflow: the sum would be smaller
+                bail_before(C_L)
+                let o = owned(r)
+                mov_rr(o, RAX)
+                push_reg(o, Cl.Int)
+            } else {
+                let r = owned(e)
+                alu_imm(0, r, clamp(q.b))
+                push_reg(r, Cl.Uns)
+            }
+        }
+        B.Copy => {
+            let to0 = pop_en()
+            let from0 = pop_en()
+            let n = clamp(q.a, 0..=CELLS)
+            let to = address(to0, n, true)
+            let from = address(from0, n, false)
+            overlap_check(to, from, n)
+            copy_cells(to, from, n)
+            drop_reg(to)
+            drop_reg(from)
+        }
+        B.Clear => {
+            let n = clamp(q.a, 0..=CELLS)
+            if n > 8 { slow(1, 0, 0) } else {
+                let to = address(pop_en(), n, true)
+                mov_imm(RAX, 0)
+                for k in 0..n { store_cell(to, k, RAX) }
+                drop_reg(to)
+            }
+        }
+        B.Idx => {
+            let k = pop_en()
+            let a = pop_en()
+            if q.c != 0 {
+                let r = in_reg(k)
+                alu_imm(7, r.r, clamp(q.b))
+                if q.b > 0x7FFFFFFF { jlost = true }
+                fail_if(C_AE, q.c)
+                element(a, r, q.a)
+            } else { element(a, k, q.a) }
+        }
+        B.IdxV => {
+            if f == 0 {
+                let k = pop_en()
+                let n = pop_en()
+                let a = pop_en()
+                if q.c != 0 {
+                    let r = in_reg(k)
+                    let m = in_reg(n)
+                    rr(true, 0x39, m.r, r.r)
+                    fail_if(C_AE, q.c)
+                    drop_reg(m)
+                    element(a, r, q.a)
+                } else {
+                    drop_reg(n)
+                    element(a, k, q.a)
+                }
+            } else {
+                let hi = in_reg(pop_en())
+                let lo = in_reg(pop_en())
+                let n = in_reg(pop_en())
+                let a = pop_en()
+                if a.k == Ek.Reg or a.k == Ek.Local { }
+                rr(true, 0x39, hi.r, lo.r)
+                fail_if(C_A, q.c)
+                rr(true, 0x39, n.r, hi.r)
+                fail_if(C_A, q.c)
+                drop_reg(n)
+                let len = owned(hi)
+                rr(true, 0x29, lo.r, len)
+                element(a, lo, q.a)
+                push_reg(len, Cl.Nat)
+            }
+        }
+        B.LdIdx => {
+            let k = pop_en()
+            let a = pop_en()
+            element(a, k, q.a)
+        }
+        B.Cut2 => {
+            let v = pop_en()
+            let u = pop_en()
+            drop_reg(u)
+            if v.k == Ek.Reg { push_en(v) } else { push_en(v) }
+        }
+        B.Add, B.Sub, B.Mul, B.MulW, B.And, B.Or, B.Xor => {
+            if f & 3 != 0 or q.op == B.MulW or wraps_next(jpc) { arith(q.op, f) } else if (q.op == B.Add or q.op == B.Sub) and next_clamp() {
+                if clamped_sum(q.op, clamp(code[clamp(jpc + 1, 0..CODE)].a)) { skip_next = true } else { slow(2, 1, 0) }
+            } else { slow(2, 1, 0) }
+        }
+        B.Div, B.Mod => { if f & 3 != 0 { divide(q.op, f, q.c) } else { slow_or_lose(2, 1) } }
+        B.Shl => { if f & 3 != 0 or wraps_next(jpc) { shift_op(q.op, f) } else { slow(2, 1, 0) } }
+        B.Shr => { if f & 3 != 0 { shift_op(q.op, f) } else { slow(2, 1, 0) } }
+        B.Neg, B.Inv => {
+            if f & 1 == 0 { slow(1, 1, 0) } else {
+                let r = owned(pop_en())
+                rex(true, 0, 0, r)
+                jb(0xF7)
+                jb((if q.op == B.Neg { 0xD8 } else { 0xD0 }) | r & 7)
+                push_reg(r, Cl.Int)
+            }
+        }
+        B.Not => {
+            let r = in_reg(pop_en())
+            rr(true, 0x85, r.r, r.r)
+            drop_reg(r)
+            set_bool(C_E)
+        }
+        B.WrapU => {
+            let e = pop_en()
+            let r = owned(e)
+            if q.a == 32 { rr(false, 0x89, r, r) } else if q.a < 32 { alu_imm(4, r, (1 << (q.a & 31)) - 1) } else if q.a < 64 {
+                shift_imm(4, r, clamp(64 - q.a))
+                shift_imm(5, r, clamp(64 - q.a))
+            }
+            push_reg(r, if q.a < 64 { Cl.Nat } else { Cl.Uns })
+        }
+        B.WrapS => {
+            let r = owned(pop_en())
+            if q.a < 64 and q.a > 0 {
+                shift_imm(4, r, clamp(64 - q.a))
+                shift_imm(7, r, clamp(64 - q.a))
+            }
+            push_reg(r, Cl.Int)
+        }
+        B.Clamp => { if f & 3 != 0 { clamp_to(min(q.a, TYPES), f) } else { slow(1, 1, type_width(min(q.a, TYPES))) } }
+        B.Fit => {
+            let t = tys[min(q.a, TYPES)]
+            if f & 3 == 0 or t.hi > 0x7FFFFFFF or t.lo < -0x80000000 { slow_or_lose(1, 1) } else {
+                let r = in_reg(pop_en())
+                if f & 1 == 0 {            // u64: only the upper bound matters, if zero is allowed
+                    if t.lo > 0 { jlost = true }
+                    alu_imm(7, r.r, clamp(t.hi))
+                    fail_if(C_A, q.c)
+                } else if t.lo == 0 {
+                    alu_imm(7, r.r, clamp(t.hi))
+                    fail_if(C_A, q.c)
+                } else {
+                    alu_imm(7, r.r, clamp(t.hi))
+                    fail_if(C_G, q.c)
+                    alu_imm(7, r.r, clamp(t.lo))
+                    fail_if(C_L, q.c)
+                }
+                push_en(En(k: r.k, v: r.v, r: r.r, c: if t.lo < 0 { Cl.Int } else { Cl.Nat }))
+            }
+        }
+        B.Min, B.Max => {
+            if f & 3 == 0 { slow(2, 1, 0) } else {
+                let b = in_reg(pop_en())
+                let a = owned(pop_en())
+                rr(true, 0x39, b.r, a)
+                let less_ = if f & 1 != 0 { 0x4C } else { 0x42 }
+                let more = if f & 1 != 0 { 0x4F } else { 0x47 }
+                rr2(true, 0, if q.op == B.Min { more } else { less_ }, a, b.r)
+                drop_reg(b)
+                push_reg(a, class_of(f))
+            }
+        }
+        B.Abs => {
+            if f & 1 == 0 { slow(1, 1, 0) } else {
+                let r = owned(pop_en())
+                mov_rr(RAX, r)
+                shift_imm(7, RAX, 63)
+                rr(true, 0x31, RAX, r)
+                rr(true, 0x29, RAX, r)
+                push_reg(r, Cl.Uns)
+            }
+        }
+        B.FAdd, B.FSub, B.FMul, B.FDiv, B.FMin, B.FMax => float_arith(q.op)
+        B.FNeg => {
+            let x = owned_xmm(pop_en())
+            mov_imm(RAX, -0x8000000000000000)
+            rr2(true, 0x66, 0x6E, 15, RAX)
+            rr2(false, 0x66, 0x57, x, 15)  // xorpd
+            push_xmm(x)
+        }
+        B.FAbs => {
+            let x = owned_xmm(pop_en())
+            mov_imm(RAX, 0x7FFFFFFFFFFFFFFF)
+            rr2(true, 0x66, 0x6E, 15, RAX)
+            rr2(false, 0x66, 0x54, x, 15)  // andpd
+            push_xmm(x)
+        }
+        B.FSqrt => {
+            let x = owned_xmm(pop_en())
+            rr2(false, 0xF2, 0x51, x, x)
+            push_xmm(x)
+        }
+        B.F32 => {
+            let x = owned_xmm(pop_en())
+            rr2(false, 0xF2, 0x5A, x, x)   // cvtsd2ss
+            rr2(false, 0xF3, 0x5A, x, x)   // cvtss2sd
+            push_xmm(x)
+        }
+        B.Float => {
+            if f & 1 == 0 { slow(1, 1, 8) } else {
+                let r = in_reg(pop_en())
+                let x = take_xmm()
+                rr2(false, 0x66, 0xEF, x, x)
+                rr2(true, 0xF2, 0x2A, x, r.r)
+                drop_reg(r)
+                push_xmm(x)
+            }
+        }
+        B.Int => {
+            let x = in_xmm(pop_en())
+            let r = take_slot(en_n)
+            rr2(true, 0xF2, 0x2C, r, x.r)  // cvttsd2si; 0x8000000000000000: out of range
+            mov_imm(RAX, -0x8000000000000000)
+            rr(true, 0x39, RAX, r)
+            bail_before(C_E)
+            drop_reg(x)
+            push_reg(r, Cl.Int)
+        }
+        B.Eq, B.Ne, B.Lt, B.Le, B.Gt, B.Ge => { if f & 3 == 0 { slow(2, 1, 23) } else { set_bool(compare_top(q.op, f)) } }
+        B.NEq, B.NNe, B.NLt, B.NLe, B.NGt, B.NGe => {
+            if f & 3 == 0 { return lose() }
+            cond_jump(q.op, f, clamp(q.c), false)
+        }
+        B.FEq, B.FNe, B.FLt, B.FLe, B.FGt, B.FGe => {
+            let n = code[clamp(jpc + 1, 0..CODE)]
+            if n.op == B.Jz and not lbs[clamp(jpc + 1, 0..CODE)].target {
+                skip_next = true
+                float_cond(q.op, clamp(n.c), true)
+            } else { float_cond(q.op, 0, false) }
+        }
+        B.StrEq => text_equal()
+        B.Jmp => {
+            go_label(clamp(q.c))
+            return true
+        }
+        B.Jz, B.Jnz => {
+            let e = pop_en()
+            if en_n > 0 {
+                if e.k == Ek.Const { mov_imm(RCX, e.v) } else {
+                    let r = in_reg(e)
+                    mov_rr(RCX, r.r)
+                    drop_reg(r)
+                }
+                settle_keep_rcx()
+                rr(true, 0x85, RCX, RCX)
+            } else {
+                let r = in_reg(e)
+                rr(true, 0x85, r.r, r.r)
+                drop_reg(r)
+            }
+            branch(if q.op == B.Jz { C_E } else { C_NE }, clamp(q.c))
+        }
+        B.Unwrap => {
+            let a = address(pop_en(), clamp(q.a + 1, 0..=CELLS), false)
+            let t = load_cell(a, clamp(q.a, 0..=CELLS))
+            rr(true, 0x85, t, t)
+            taken_r = taken_r & ~(1 << t) & 0xFFFF
+            fail_if(C_E, q.c)
+            push_en(a)
+        }
+        B.Dup => {
+            if q.a >= en_n { return lose() }
+            let e = ents[en_n - 1 - q.a]
+            if e.c == Cl.Wide { return lose() }
+            match e.k {
+                Ek.Reg => {
+                    let r = take_slot(en_n)
+                    if ents[clamp(en_n - 1 - q.a, 0..JMAXD)].k == Ek.Mem { return lose() }
+                    mov_rr(r, e.r)
+                    push_reg(r, e.c)
+                }
+                Ek.Xmm => {
+                    let x = take_xmm()
+                    if ents[clamp(en_n - 1 - q.a, 0..JMAXD)].k == Ek.Mem { return lose() }
+                    rr2(false, 0, 0x28, x, e.r)
+                    push_xmm(x)
+                }
+                Ek.Mem => {
+                    let r = take_slot(en_n)
+                    st_load(r, J_FNP)
+                    at_op(true, 0x8B, r, r, vst_disp(clamp(en_n - 1 - q.a)))
+                    push_reg(r, e.c)
+                }
+                else => push_en(e)
+            }
+        }
+        B.Pop => { for _ in 0..min(q.a, JMAXD) { if en_n > 0 {
+            en_n -= 1
+            drop_reg(ents[en_n])
+        } } }
+        B.Mark => {
+            if mark_n_ >= 40 { return lose() }
+            mark_off[mark_n_] = q.a
+            mark_d[mark_n_] = en_n
+            mark_n_ += 1
+            st_load(RAX, J_FN)
+            if en_n > 0 { alu_imm(0, RAX, en_n) }
+            frame_op(true, 0, false, 0x89, RAX, q.a)
+        }
+        B.Cut => {
+            let d = mark_find(q.a)
+            if d > en_n { return lose() }
+            while en_n > d {
+                en_n -= 1
+                drop_reg(ents[en_n])
+            }
+        }
+        B.Call => call_op(q.a, f)
+        B.Ret => {
+            ret_op(clamp(q.a))
+            return true
+        }
+        B.RetAgg => {
+            let n = clamp(q.a, 0..=CELLS)
+            let from = address(pop_en(), n, false)
+            let r = take_slot(en_n)
+            frame_op(true, 0, false, 0x8B, r, 0)
+            let to = address(En(k: Ek.Reg, v: 0, r: r, c: Cl.Nat), n, true)
+            overlap_check(to, from, n)
+            copy_cells(to, from, n)
+            drop_reg(to)
+            drop_reg(from)
+            ret_op(0)
+            return true
+        }
+        B.Native => { if not slow_native(q.a, f) { return lose() } }
+        B.Out => {
+            let extra = if q.b == 1 { 1 } else { 0 }
+            slow(if q.a == 0 { clamp(2 + extra) } else if q.a == 4 { 0 } else { clamp(1 + extra) }, 0, 0)
+        }
+        B.OutEnum => slow(if q.b == 1 { 2 } else { 1 }, 0, 0)
+        B.Swap => {
+            if q.a != 1 { slow(2, 0, 0) } else {
+                let b = address(pop_en(), 1, true)
+                let a = address(pop_en(), 1, true)
+                let x = load_cell(a, 0)
+                let y = load_cell(b, 0)
+                store_cell(a, 0, y)
+                store_cell(b, 0, x)
+                taken_r = taken_r & ~(1 << x) & ~(1 << y) & 0xFFFF
+                drop_reg(a)
+                drop_reg(b)
+            }
+        }
+        B.PopCount => {
+            let r = owned(pop_en())
+            rr2(true, 0xF3, 0xB8, r, r)
+            push_reg(r, Cl.Nat)
+        }
+        B.Clz, B.Ctz => slow(1, 1, 23)
+        B.Rotl => {
+            let k = in_reg(pop_en())
+            let r = owned(pop_en())
+            mov_rr(RCX, k.r)
+            drop_reg(k)
+            rex(q.a != 32, 0, 0, r)
+            jb(0xD3)
+            jb(0xC0 | r & 7)
+            push_reg(r, if q.a == 32 { Cl.Nat } else { Cl.Uns })
+        }
+        B.Fill => slow(1, 0, 0)
+        B.Check => return lose()
+        B.Trap => {
+            leave_code(jpc)
+            return true
+        }
+    }
+    return false
+}
+var skip_next: bool = false
+fn lose() -> bool {
+    jlost = true
+    return false
+}
+fn slow_or_lose(taken: 0..=5, res: 0..=2) { if code[clamp(jpc, 0..CODE)].c != 0 { jlost = true } else { slow(taken, res, 0) } }
+fn next_clamp() -> bool {
+    let p = jpc + 1
+    if p >= CODE { return false }
+    return code[p].op == B.Clamp and not lbs[p].target and code[p].a <= TYPES
+}
+fn settle_keep_rcx() { settle_stack() }    // settle_stack does not use rcx
+// A variable is about to change: copies still waiting on the stack keep the old value.
+fn keep_old(l: Loc_) {
+    for k in 0..en_n {
+        if ents[k].k == Ek.Local and not l.x and ents[k].r == l.r {
+            let r = take_slot(k)
+            mov_rr(r, l.r)
+            ents[k].k = Ek.Reg
+            ents[k].r = r
+        }
+        if ents[k].k == Ek.XLocal and l.x and ents[k].r == l.r {
+            let r = take_xmm()
+            rr2(false, 0, 0x28, r, l.r)
+            ents[k].k = Ek.Xmm
+            ents[k].r = r
+        }
+    }
+}
+const NTAKE: [16]0..=5 = [1, 3, 5, 4, 5, 5, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0]
+fn slow_native(id: u32, f: i64) -> bool {
+    let k = native_of[min(id, FUNS)]
+    if k >= 14 { return false }
+    slow(NTAKE[k], if 7 <= k <= 12 { 1 } else { 0 }, f)
+    return true
+}
+fn translate_fn(i: 0..INSTS, from: 0..=CODE, to: 0..=CODE) {
+    let hot0 = jhot
+    let cold0 = jcold
+    let calls0 = call_fix_n
+    jlost = false
+    cur_jit = i
+    en_n = 0
+    prior_n = 0
+    taken_r = 0
+    xpool = 0
+    hole_n = 0
+    mark_n_ = 0
+    in_cold = false
+    for k in from..=to { if k <= CODE { lbs[k] = zero } }
+    for k in from..to { if code[k].c != 0 and code[k].c <= CODE { lbs[code[k].c].target = true } }
+    choose_locals(i, from, to)
+    in_cold = true                         // common exit of the function
+    fn_exit = jnow()                       // the machine must know which function it is in
+    store_imm(RBP, J_INST * 8, cur_jit)
+    save_locals()
+    land(jmp_(), raw_exit)
+    in_cold = false
+    while jhot & 15 != 0 { jb(0x90) }
+    let start_ = jnow()
+    jpc = from
+    make_entry(from, start_, true)
+    jhead[i] = start_
+    for l in locs_[0..loc_n_] { if l.off < insts[i].args { if l.x { frame_op(false, 0xF3, true, 0x7E, l.r, clamp(l.off)) } else { frame_op(true, 0, false, 0x8B, l.r, clamp(l.off)) } } }
+    var dead = false
+    var pc = from
+    while pc < to and pc < CODE and not jlost {
+        jpc = pc
+        if lbs[pc].target {
+            let cut_ = code[pc].op == B.Cut
+            if not dead {
+                settle_stack()
+                note_label(pc, en_n)
+            }
+            if lbs[pc].seen {
+                en_n = lbs[pc].n
+                taken_r = 0
+                xpool = 0
+                for k in 0..en_n {
+                    let c = match lbs[pc].cls >> (k * 2) & 3 {
+                        0 => Cl.Nat
+                        1 => Cl.Int
+                        2 => Cl.Uns
+                        else => Cl.Wide
+                    }
+                    if k < 4 {
+                        ents[k] = En(k: Ek.Reg, v: 0, r: SLOTS[k], c: c)
+                        taken_r = taken_r | 1 << SLOTS[k]
+                    } else { ents[k] = En(k: Ek.Mem, v: 0, r: 0, c: c) }
+                }
+                dead = false
+                lbs[pc].at = jnow()
+                if not cut_ { make_entry(pc, lbs[pc].at, true) }
+            }
+        }
+        if dead {
+            pc += 1
+            continue
+        }
+        snapshot()
+        skip_next = false
+        dead = translate(code[pc])
+        if code[pc].op == B.Cut and lbs[pc].target and pc + 1 <= CODE and not dead {
+            settle_stack()
+            make_entry(pc + 1, jnow(), true)
+        }
+        pc += if skip_next { 2 } else { 1 }
+    }
+    for h in holes[0..hole_n] { if lbs[h.pc].at != 0 { land(h.at, lbs[h.pc].at) } else { jlost = true } }
+    if not dead { jlost = true }
+    if jlost {                             // all is undone: the function will stay interpreted
+        jhot = hot0
+        jcold = cold0
+        call_fix_n = calls0
+        jhead[i] = 0
+        for k in from..=to { if k <= CODE {
+            jentry[k] = 0
+            jreturn[k] = 0
+        } }
+    } else { jcount = clamp(jcount + 1) }
+}
+// Translates the whole program. The code runs only once its area is closed to writing (jit_seal).
+fn jit_build() denies all {
+    jready = false
+    jcount = 0
+    jhot = 0
+    jcold = jmid
+    call_fix_n = 0
+    in_cold = false
+    jlost = false
+    for k in 0..=CODE {
+        jentry[k] = 0
+        jreturn[k] = 0
+    }
+    for k in 0..=INSTS {
+        jhead[k] = 0
+        jslow[k] = 0
+    }
+    if paranoid { return }                 // the proofs are rechecked in the machine
+    // offset 0: return to an untranslated function. rdx = instruction, rcx = results
+    at_op(true, 0x8B, RAX, RSI, 24)
+    st_store(J_INST, RAX)
+    mov_rr(RAX, RDX)
+    mov_imm(RDX, 0)
+    raw_exit = jnow()                      // rax = instruction, rcx = height, rdx = line
+    st_store(J_PC, RAX)
+    rex(true, RCX, 0, RBP)
+    jb(0x03)
+    jb(0x80 | 1 << 3 | 5)
+    jd(J_FN * 8)
+    st_store(J_SP, RCX)
+    st_store(J_AT, RDX)
+    st_store(J_FP, R13)
+    jb(0xC3)                               // ret
+    let enter = jnow()
+    st_load(R12, J_MEM)
+    st_load(R13, J_FP)
+    at_op(false, 0xFF, 4, RBP, J_GO * 8)   // jmp [J_GO]
+    jst[J_CONST] = enter
+    for i in 0..inst_n {
+        if insts[i].entry == 0 or funs[insts[i].f].native != 0 { continue }
+        var end: 0..=CODE = code_n         // function codes follow one another
+        for j in 0..inst_n { if insts[j].entry > insts[i].entry and insts[j].entry < end { end = insts[j].entry } }
+        translate_fn(i, insts[i].entry, end)
+    }
+    in_cold = true
+    for c in call_fix[0..call_fix_n] {
+        if jhead[c.q] != 0 { land(c.at, jhead[c.q]) } else {
+            land(c.at, jnow())
+            store_imm(RBP, J_INST * 8, c.q)
+            mov_imm(RAX, insts[c.q].entry)
+            mov_imm(RCX, 0)
+            mov_imm(RDX, 0)
+            land(jmp_(), raw_exit)
+        }
+    }
+    in_cold = false
+    jready = jcount > 0 and jcold + 64 < jend
+}
+// Advances the program: machine code where it exists, the machine of vm.bn for the rest. budget: instructions, roughly.
+var vm_turns: u64 = 0                      // instructions left to the machine
+fn vm_go(budget: 1..=100000000) {
+    if not jready or vbreaking {
+        vm_run(budget)
+        return
+    }
+    jst[J_FUEL] = budget
+    var turns: 0..=100000 = 0
+    while vstate == Vs.Running and turns < 100000 {
+        turns += 1
+        let e = jentry[vpc]
+        let d = jdepth[vpc]
+        if e != 0 and vsp >= d and vsp - d < STACK - 2 * JMAXD and vfp + insts[min(vinst, INSTS - 1)].frame + 8 <= CELLS and vinst < INSTS {
+            jst[J_FN] = vsp - d
+            jst[J_FNP] = wrap(jst[J_VST] + (vsp - d) * 16)
+            jst[J_TOP] = vtop
+            jst[J_CN] = vcn
+            jst[J_INST] = vinst
+            jst[J_FP] = vfp
+            jst[J_GO] = wrap(jst[J_BASE] + e)
+            jit_enter(wrap(jst[J_BASE] + jst[J_CONST]))
+            vpc = clamp(jst[J_PC])
+            vsp = clamp(jst[J_SP])
+            if jst[J_AT] != 0 { vat = clamp(jst[J_AT]) }
+            vfp = clamp(jst[J_FP])
+            vtop = clamp(jst[J_TOP])
+            vcn = clamp(jst[J_CN])
+            vinst = clamp(jst[J_INST])
+            if wrap(jst[J_FUEL], u32) >= 0x80000000 {
+                vcount = clamp(vcount + budget)
+                return
+            }
+        }
+        vm_turns = clamp(vm_turns + 1)
+        vm_run(1)
+    }
+    vcount = clamp(vcount + clamp(budget - clamp(jst[J_FUEL], 0..=0x7FFFFFFF), 0..=100000000))
+}

@@ -1,0 +1,23 @@
+fn fib(n: 0..=40) -> 0..=200000000 decreases n {
+    if n < 2 { return n }
+    return fit(fib(n - 1) + fib(n - 2)) else 0
+}
+
+fn search(s: []u32, x: u32) -> ?nat {
+    var lo = 0
+    var hi = s.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s[mid] == x { return mid }
+        if s[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    return none
+}
+
+fn main() {
+    print("Hello! fib(30) = {fib(30)}")
+    let t: [5]u32 = [2, 3, 5, 7, 11]
+    let i = search(t, 7) else 99
+    print("7 is at index {i}")
+    print("pi/6 -> {sin(0.5235987755982988)} and {-42} {i == 3}")
+}

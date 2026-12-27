@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "borne-lang"
+version = "0.1.0"
+description = "Borne: a small systems language that proves bounds, overflow, time and data flow at compile time"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["compiler", "programming-language", "verification", "systems"]
+classifiers = ["Development Status :: 3 - Alpha", "Intended Audience :: Developers", "Topic :: Software Development :: Compilers", "Programming Language :: Python :: 3"]
+dependencies = ["ziglang>=0.15"]          # contains clang and LLVM: nothing else to install
+
+[project.scripts]
+borne = "borne_lang.compiler.cli:main"
+
+[tool.setuptools]
+packages = ["borne_lang", "borne_lang.compiler"]
+package-dir = { "borne_lang" = ".", "borne_lang.compiler" = "compiler" }
+include-package-data = false
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
+
+[tool.setuptools.package-data]
+"borne_lang.compiler" = ["runtime.c"]
+borne_lang = ["std/*.bn", "std/roots.bin", "self/*.bn", "examples/*.bn"]

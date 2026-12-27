@@ -1,0 +1,298 @@
+// Borne: DEFLATE, zlib and gzip decompression. Not a single "trusted" line: a malicious archive can only fail.
+struct Huff { fast: [2048]u16, count: [16]u16, symbol: [288]u16 }
+struct Bits { at: nat, hold: u64, have: 0..=64 }
+
+const LEN_BASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LEN_MORE: [29]0..=5 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DIST_BASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DIST_MORE: [30]0..=13 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const ORDER: [19]0..19 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fn refill(src: []u8, mut b: Bits) {
+    while b.have <= 56 and b.at < src.len {
+        b.hold = b.hold | src[b.at] << b.have
+        b.at += 1
+        b.have += 8
+    }
+}
+// Takes n bits; past the end of the data, gives zeros (the caller checks "over").
+fn take(src: []u8, mut b: Bits, n: 0..=16) -> 0..65536 {
+    if b.have < n { refill(src, mut b) }
+    let v = b.hold & (1 << n) - 1
+    b.hold = b.hold >> n
+    b.have = clamp(b.have - n)
+    return v
+}
+fn over(src: []u8, b: Bits) -> bool { return b.at >= src.len and b.have == 0 }
+
+fn huff_build(mut h: Huff, lens: []u8) -> bool {
+    h.count = zero
+    for l in lens { if l < 16 { h.count[l] = clamp(h.count[l] + 1) } }
+    h.count[0] = 0
+    var offs: [17]u16 = zero
+    var left: -65536..=65536 = 1
+    for i in 1..16 {
+        left = clamp(left * 2 - h.count[i])
+        if left < 0 { return false }
+        offs[i + 1] = clamp(offs[i] + h.count[i])
+    }
+    for s in 0..min(lens.len, 288) {
+        let l = lens[s]
+        if l > 0 and l < 16 {
+            let o = offs[l]
+            if o < 288 { h.symbol[o] = s }
+            offs[l] = clamp(offs[l] + 1)
+        }
+    }
+    // direct table for codes of 11 bits or less
+    h.fast = zero
+    var code: u32 = 0
+    var index: u32 = 0
+    for l in 1..12 {
+        for _ in 0..h.count[l] {
+            var rev: u32 = 0               // code, bits in reading order
+            for k in 0..l { rev = rev | (code >> k & 1) << (l - 1 - k) }
+            let sym = h.symbol[index] else 0
+            var at = rev
+            while at < 2048 {
+                h.fast[at] = clamp(sym << 4 | l)
+                at += 1 << l
+            }
+            code = wrap(code + 1)
+            index = wrap(index + 1)
+        }
+        code = wrap(code << 1)
+    }
+    return true
+}
+fn huff_read(src: []u8, mut b: Bits, h: Huff) -> 0..=65535 {
+    if b.have < 16 { refill(src, mut b) }
+    let e = h.fast[b.hold & 2047]
+    if e != 0 {
+        let l = e & 15
+        b.hold = b.hold >> l
+        b.have = clamp(b.have - l)
+        return e >> 4
+    }
+    var code: i64 = 0
+    var first: i64 = 0
+    var index: i64 = 0
+    for l in 1..16 {
+        code = wrap(code | b.hold & 1)
+        b.hold = b.hold >> 1
+        b.have = clamp(b.have - 1)
+        let c = h.count[l]
+        if wrap(code - first, i64) < c { return h.symbol[wrap(index + code - first, i64)] else 65535 }
+        index = wrap(index + c)
+        first = wrap((first + c) * 2)
+        code = wrap(code * 2)
+    }
+    return 65535
+}
+// Fast loop, far from the edges: eight bytes read at once, up to three literals per read, copies by eight.
+// Stops before any special case; the slow loop finishes. True if the block is complete.
+fn inflate_run(src: []u8, mut dst: []u8, mut b: Bits, mut done: nat, lit: Huff, dist: Huff) -> bool {
+    var at = b.at
+    var hold = b.hold
+    var have: 0..=64 = b.have
+    var n = done
+    var ended = false
+    while at + 8 <= src.len and n + 280 <= dst.len and have < 64 {
+        hold = hold | wrap((src[at] | src[at + 1] << 8 | src[at + 2] << 16 | src[at + 3] << 24 | src[at + 4] << 32 | src[at + 5] << 40 | src[at + 6] << 48 | src[at + 7] << 56) << have, u64)
+        at += (63 - have) >> 3
+        have = have | 56
+        var e = lit.fast[hold & 2047]
+        if 0 < e < 4096 {                  // literal
+            hold = hold >> (e & 15)
+            have = clamp(have - (e & 15))
+            dst[n] = e >> 4
+            n += 1
+            e = lit.fast[hold & 2047]
+            if 0 < e < 4096 {
+                hold = hold >> (e & 15)
+                have = clamp(have - (e & 15))
+                dst[n] = e >> 4
+                n += 1
+                e = lit.fast[hold & 2047]
+                if 0 < e < 4096 {
+                    hold = hold >> (e & 15)
+                    have = clamp(have - (e & 15))
+                    dst[n] = e >> 4
+                    n += 1
+                }
+                continue
+            }
+        }
+        // length and distance: 48 bits at most, and at least 45 remain after a literal; otherwise the slow loop does it
+        if have < 48 { continue }
+        let s = e >> 4
+        if e == 0 { break }
+        if s == 256 {
+            hold = hold >> (e & 15)
+            have = clamp(have - (e & 15))
+            ended = true
+            break
+        }
+        if s >= 286 { break }
+        let k: 0..29 = clamp(s - 257)
+        var h2 = hold >> (e & 15)
+        var used = (e & 15) + LEN_MORE[k]
+        let len = LEN_BASE[k] + (h2 & (1 << LEN_MORE[k]) - 1)
+        h2 = h2 >> LEN_MORE[k]
+        let d = dist.fast[h2 & 2047]
+        if d == 0 or d >= 480 { break }
+        let ds: 0..30 = d >> 4
+        h2 = h2 >> (d & 15)
+        used += (d & 15) + DIST_MORE[ds]
+        let back = DIST_BASE[ds] + (h2 & (1 << DIST_MORE[ds]) - 1)
+        if back > n { break }
+        hold = h2 >> DIST_MORE[ds]
+        have = clamp(have - used)
+        let end = n + len
+        if back >= 8 {
+            while n < end and n + 8 <= dst.len and back <= n {
+                let p = n - back
+                let a = dst[p]
+                let q = dst[p + 1]
+                let c = dst[p + 2]
+                let g = dst[p + 3]
+                let i = dst[p + 4]
+                let j = dst[p + 5]
+                let l = dst[p + 6]
+                let m = dst[p + 7]
+                dst[n] = a
+                dst[n + 1] = q
+                dst[n + 2] = c
+                dst[n + 3] = g
+                dst[n + 4] = i
+                dst[n + 5] = j
+                dst[n + 6] = l
+                dst[n + 7] = m
+                n += 8
+            }
+        } else {
+            while n < end and n < dst.len and back <= n {
+                dst[n] = dst[n - back]
+                n += 1
+            }
+        }
+        n = min(end, dst.len)
+    }
+    b.at = at
+    b.hold = hold & (1 << min(have, 63)) - 1       // the slow loop expects zeros beyond this point
+    b.have = have
+    done = n
+    return ended
+}
+// Decompresses a raw DEFLATE stream; returns the size written.
+fn inflate(src: []u8, mut dst: []u8) -> ?nat {
+    var b: Bits = zero
+    var n = 0
+    var lit: Huff = zero
+    var dist: Huff = zero
+    while true {
+        let last = take(src, mut b, 1)
+        let kind = take(src, mut b, 2)
+        if kind == 0 {
+            let skip: 0..=7 = b.have % 8
+            _ = take(src, mut b, skip)
+            let len = take(src, mut b, 16)
+            let inv = take(src, mut b, 16)
+            if len ^ inv != 0xFFFF { return none }
+            for _ in 0..len {
+                if n >= dst.len or over(src, b) { return none }
+                dst[n] = take(src, mut b, 8) & 255
+                n += 1
+            }
+        } else if kind == 3 { return none } else {
+            var lens: [320]u8 = zero
+            if kind == 1 {
+                for i in 0..288 { lens[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
+                if not huff_build(mut lit, lens[0..288]) { return none }
+                for i in 0..30 { lens[i] = 5 }
+                if not huff_build(mut dist, lens[0..30]) { return none }
+            } else {
+                let nl = (take(src, mut b, 5) & 31) + 257
+                let nd = (take(src, mut b, 5) & 31) + 1
+                let nc = (take(src, mut b, 4) & 15) + 4
+                if nl > 286 { return none }
+                var cl: [19]u8 = zero
+                for i in 0..nc { cl[ORDER[i]] = take(src, mut b, 3) & 7 }
+                if not huff_build(mut lit, cl) { return none }
+                var i: 0..=320 = 0
+                while i < nl + nd {
+                    let s = huff_read(src, mut b, lit)
+                    if s < 16 {
+                        if i < 320 {
+                            lens[i] = s
+                            i += 1
+                        }
+                    } else {
+                        if s > 18 { return none }
+                        var v: u8 = 0
+                        var rep = 0
+                        if s == 16 {
+                            if i == 0 { return none }
+                            v = lens[i - 1]
+                            rep = 3 + take(src, mut b, 2)
+                        } else if s == 17 { rep = 3 + take(src, mut b, 3) } else { rep = 11 + take(src, mut b, 7) }
+                        if i + rep > nl + nd { return none }
+                        for _ in 0..rep { if i < 320 {
+                            lens[i] = v
+                            i += 1
+                        } }
+                    }
+                    if over(src, b) { return none }
+                }
+                if not huff_build(mut lit, lens[0..nl]) or not huff_build(mut dist, lens[nl..nl + nd]) { return none }
+            }
+            while true {
+                if inflate_run(src, mut dst, mut b, mut n, lit, dist) { break }
+                let s = huff_read(src, mut b, lit)
+                if s < 256 {
+                    if n >= dst.len { return none }
+                    dst[n] = s
+                    n += 1
+                    if over(src, b) { return none }
+                    continue
+                }
+                if s == 256 { break }
+                let k = s - 257
+                if k >= 29 { return none }
+                let len = LEN_BASE[k] + take(src, mut b, LEN_MORE[k])
+                let ds = huff_read(src, mut b, dist)
+                if ds >= 30 { return none }
+                let back = DIST_BASE[ds] + take(src, mut b, DIST_MORE[ds])
+                if back > n or n + len > dst.len { return none }
+                for _ in 0..len {
+                    if n < dst.len and back <= n {
+                        dst[n] = dst[n - back]
+                        n += 1
+                    }
+                }
+            }
+        }
+        if last == 1 { return n }
+    }
+}
+fn gunzip(src: []u8, mut dst: []u8) -> ?nat {
+    if src.len < 18 { return none }
+    if src[0] != 0x1F or src[1] != 0x8B or src[2] != 8 { return none }
+    let flags = src[3]
+    var at: nat = 10
+    if flags & 4 != 0 { at = 12 + src[10] + src[11] * 256 }
+    for bit in 3..5 {
+        if flags >> bit & 1 == 1 {
+            while at < src.len and src[at] != 0 { at += 1 }
+            at = clamp(at + 1)
+        }
+    }
+    if flags & 2 != 0 { at = clamp(at + 2) }
+    if at >= src.len { return none }
+    return inflate(src[at..src.len], mut dst)
+}
+fn zlib_open(src: []u8, mut dst: []u8) -> ?nat {
+    if src.len < 6 { return none }
+    if src[0] & 15 != 8 { return none }
+    return inflate(src[2..src.len], mut dst)
+}

@@ -1,0 +1,32 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install ziglang          # brings clang + LLVM; no system toolchain needed
+      - name: Reference and self-hosted compilers agree, proofs hold
+        run: |
+          python3 tests/refusals.py
+          python3 tests/doc.py
+          python3 tests/fuzz.py 1 150
+          python3 tests/fuzz_flow.py 1 20
+          ./borne build tests/studio_bridge.bn -o /tmp/studio
+          python3 tests/durations.py /tmp/studio 15
+          python3 tests/dependencies.py /tmp/studio 12
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install ziglang
+      - name: Cross-compile for several systems
+        run: |
+          for t in x86_64-linux-musl aarch64-linux-musl x86_64-windows-gnu aarch64-macos; do
+            ./borne build examples/search.bn --target $t -o /tmp/r_$t
+            file /tmp/r_$t
+          done

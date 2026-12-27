@@ -1,0 +1,30 @@
+// Traffic: measures what enters and leaves through the network,
+// and refuses any packet that is not encrypted (except DHCP).
+// Its totals survive restarts: `keep`.
+import "extension.bn"
+
+keep var received: u64 = 0
+keep var sent: u64 = 0
+var last: u64 = 0
+keep var peak: u64 = 0
+var refused: u64 = 0
+
+fn on_packet(p: Packet) -> Verdict {
+    if p.incoming { received = clamp(received + p.size) } else { sent = clamp(sent + p.size) }
+    let known = p.port == 443 or p.port == 853 or p.protocol == 17 and (p.port == 67 or p.port == 68)
+    if known { return Verdict.Allow }
+    refused = clamp(refused + 1)
+    return Verdict.Block
+}
+
+fn on_second(second: nat) {
+    let total = received / 2 + sent / 2
+    let rate = if last > 0 and total > last { min(total - last, 1000000000) * 2 } else { 0 }
+    last = total
+    peak = max(peak, rate)
+    show(0, "bytes received", received)
+    show(1, "bytes sent", sent)
+    show(2, "bytes per second", rate)
+    show(3, "peak", peak)
+    show(4, "packets refused", refused)
+}

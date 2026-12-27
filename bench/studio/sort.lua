@@ -1,0 +1,2 @@
+local bit=require"bit" local t={} local function sift(a,root,n) while true do local l=root*2+1 if l>=n then return end local c=l if l+1<n and a[l]<a[l+1] then c=l+1 end if a[root]>=a[c] then return end a[root],a[c]=a[c],a[root] root=c end end
+for p=1,5 do local s=12345 for i=0,99999 do local lo=s%65536 local hi=(s-lo)/65536 s=(((hi*1664525)%65536)*65536+lo*1664525+1013904223)%4294967296 t[i]=s end for k=49999,0,-1 do sift(t,k,100000) end for e=99999,1,-1 do t[0],t[e]=t[e],t[0] sift(t,0,e) end end print(t[50000])

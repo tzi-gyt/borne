@@ -1,0 +1,2 @@
+const t=new Uint32Array(100000);function sift(a,root,n){for(;;){const l=root*2+1;if(l>=n)return;const c=l+1<n&&a[l]<a[l+1]?l+1:l;if(a[root]>=a[c])return;const x=a[root];a[root]=a[c];a[c]=x;root=c;}}
+for(let p=0;p<5;p++){let s=12345;for(let i=0;i<100000;i++){s=(Math.imul(s,1664525)+1013904223)>>>0;t[i]=s;}for(let k=49999;k>=0;k--)sift(t,k,100000);for(let e=99999;e>0;e--){const x=t[0];t[0]=t[e];t[e]=x;sift(t,0,e);}}console.log(t[50000]);

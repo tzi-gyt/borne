@@ -1,0 +1,1205 @@
+// Borne: cryptography. Not a single "trusted" line.
+// Keys have a secret type: the compiler forbids any branch, index or division that depends on them.
+import "crypto_tables.bn"
+
+type Byte = secret u8
+type Key32 = [32]secret u8
+
+// ================================================================ SHA-256
+struct Sha256 { h: [8]secret u32, buf: [64]secret u8, n: 0..64, total: u64 }
+
+fn sha256_init(mut s: Sha256) {
+    for i in 0..8 { s.h[i] = H256[i] }
+    s.n = 0
+    s.total = 0
+}
+fn sha256_block(mut h: [8]secret u32, b: []secret u8) {
+    if b.len < 64 { return }
+    var w: [64]secret u32 = zero
+    for i in 0..16 { w[i] = b[i * 4] << 24 | b[i * 4 + 1] << 16 | b[i * 4 + 2] << 8 | b[i * 4 + 3] }
+    for i in 16..64 {
+        let a = w[i - 15]
+        let c = w[i - 2]
+        let s0 = rotl(a, 25) ^ rotl(a, 14) ^ a >> 3
+        let s1 = rotl(c, 15) ^ rotl(c, 13) ^ c >> 10
+        w[i] = wrap(w[i - 16] + s0 + w[i - 7] + s1)
+    }
+    var va: secret u32 = h[0]
+    var vb: secret u32 = h[1]
+    var vc: secret u32 = h[2]
+    var vd: secret u32 = h[3]
+    var ve: secret u32 = h[4]
+    var vf: secret u32 = h[5]
+    var vg: secret u32 = h[6]
+    var vh: secret u32 = h[7]
+    for r in 0..8 {                        // eight unrolled rounds
+        let i = r * 8
+        let t0: secret u32 = wrap(vh + (rotl(ve, 26) ^ rotl(ve, 21) ^ rotl(ve, 7)) + (vg ^ ve & (vf ^ vg)) + K256[i + 0] + w[i + 0])
+        vd = wrap(vd + t0)
+        vh = wrap(t0 + (rotl(va, 30) ^ rotl(va, 19) ^ rotl(va, 10)) + (va & vb | vc & (va | vb)))
+        let t1: secret u32 = wrap(vg + (rotl(vd, 26) ^ rotl(vd, 21) ^ rotl(vd, 7)) + (vf ^ vd & (ve ^ vf)) + K256[i + 1] + w[i + 1])
+        vc = wrap(vc + t1)
+        vg = wrap(t1 + (rotl(vh, 30) ^ rotl(vh, 19) ^ rotl(vh, 10)) + (vh & va | vb & (vh | va)))
+        let t2: secret u32 = wrap(vf + (rotl(vc, 26) ^ rotl(vc, 21) ^ rotl(vc, 7)) + (ve ^ vc & (vd ^ ve)) + K256[i + 2] + w[i + 2])
+        vb = wrap(vb + t2)
+        vf = wrap(t2 + (rotl(vg, 30) ^ rotl(vg, 19) ^ rotl(vg, 10)) + (vg & vh | va & (vg | vh)))
+        let t3: secret u32 = wrap(ve + (rotl(vb, 26) ^ rotl(vb, 21) ^ rotl(vb, 7)) + (vd ^ vb & (vc ^ vd)) + K256[i + 3] + w[i + 3])
+        va = wrap(va + t3)
+        ve = wrap(t3 + (rotl(vf, 30) ^ rotl(vf, 19) ^ rotl(vf, 10)) + (vf & vg | vh & (vf | vg)))
+        let t4: secret u32 = wrap(vd + (rotl(va, 26) ^ rotl(va, 21) ^ rotl(va, 7)) + (vc ^ va & (vb ^ vc)) + K256[i + 4] + w[i + 4])
+        vh = wrap(vh + t4)
+        vd = wrap(t4 + (rotl(ve, 30) ^ rotl(ve, 19) ^ rotl(ve, 10)) + (ve & vf | vg & (ve | vf)))
+        let t5: secret u32 = wrap(vc + (rotl(vh, 26) ^ rotl(vh, 21) ^ rotl(vh, 7)) + (vb ^ vh & (va ^ vb)) + K256[i + 5] + w[i + 5])
+        vg = wrap(vg + t5)
+        vc = wrap(t5 + (rotl(vd, 30) ^ rotl(vd, 19) ^ rotl(vd, 10)) + (vd & ve | vf & (vd | ve)))
+        let t6: secret u32 = wrap(vb + (rotl(vg, 26) ^ rotl(vg, 21) ^ rotl(vg, 7)) + (va ^ vg & (vh ^ va)) + K256[i + 6] + w[i + 6])
+        vf = wrap(vf + t6)
+        vb = wrap(t6 + (rotl(vc, 30) ^ rotl(vc, 19) ^ rotl(vc, 10)) + (vc & vd | ve & (vc | vd)))
+        let t7: secret u32 = wrap(va + (rotl(vf, 26) ^ rotl(vf, 21) ^ rotl(vf, 7)) + (vh ^ vf & (vg ^ vh)) + K256[i + 7] + w[i + 7])
+        ve = wrap(ve + t7)
+        va = wrap(t7 + (rotl(vb, 30) ^ rotl(vb, 19) ^ rotl(vb, 10)) + (vb & vc | vd & (vb | vc)))
+    }
+    h[0] = wrap(h[0] + va)
+    h[1] = wrap(h[1] + vb)
+    h[2] = wrap(h[2] + vc)
+    h[3] = wrap(h[3] + vd)
+    h[4] = wrap(h[4] + ve)
+    h[5] = wrap(h[5] + vf)
+    h[6] = wrap(h[6] + vg)
+    h[7] = wrap(h[7] + vh)
+}
+fn sha256_add(mut s: Sha256, data: []secret u8) {
+    s.total = wrap(s.total + data.len)
+    var i: nat = 0
+    while i < data.len {
+        if s.n == 0 {                      // whole blocks, without going through the buffer
+            while i + 64 <= data.len {
+                sha256_block(mut s.h, data[i..i + 64])
+                i += 64
+            }
+            if i >= data.len { return }
+        }
+        let k = s.n
+        s.buf[k] = data[i]
+        i += 1
+        if k == 63 {
+            let b = copy(s.buf)
+            sha256_block(mut s.h, b)
+            s.n = 0
+        } else { s.n = k + 1 }
+    }
+}
+fn sha256_end(mut s: Sha256, mut out: Key32) {
+    let bits: u64 = wrap(s.total * 8)
+    sha256_add(mut s, "\x80")
+    while s.n != 56 { sha256_add(mut s, "\0") }
+    var l: [8]u8 = zero
+    for i in 0..8 { l[i] = bits >> (56 - i * 8) & 255 }
+    sha256_add(mut s, l)
+    for i in 0..32 { out[i] = s.h[i / 4] >> (24 - i % 4 * 8) & 255 }
+}
+fn sha256(data: []secret u8, mut out: Key32) {
+    var s: Sha256 = zero
+    sha256_init(mut s)
+    sha256_add(mut s, data)
+    sha256_end(mut s, mut out)
+}
+
+// ================================================================ SHA-512 and SHA-384
+struct Sha512 { h: [8]secret u64, buf: [128]secret u8, n: 0..128, total: u64 }
+
+fn sha512_init(mut s: Sha512, bits: 384..=512) {
+    for i in 0..8 { s.h[i] = if bits == 384 { H384[i] } else { H512[i] } }
+    s.n = 0
+    s.total = 0
+}
+fn sha512_block(mut h: [8]secret u64, b: []secret u8) {
+    if b.len < 128 { return }
+    var w: [80]secret u64 = zero
+    for i in 0..16 {
+        var x: secret u64 = 0
+        for k in 0..8 { x = wrap(x << 8 | b[i * 8 + k]) }
+        w[i] = x
+    }
+    for i in 16..80 {
+        let a = w[i - 15]
+        let c = w[i - 2]
+        let s0 = rotl(a, 63) ^ rotl(a, 56) ^ a >> 7
+        let s1 = rotl(c, 45) ^ rotl(c, 3) ^ c >> 6
+        w[i] = wrap(w[i - 16] + s0 + w[i - 7] + s1)
+    }
+    var v = h
+    for i in 0..80 {
+        let e = v[4]
+        let a = v[0]
+        let t1: secret u64 = wrap(v[7] + (rotl(e, 50) ^ rotl(e, 46) ^ rotl(e, 23)) + (v[6] ^ e & (v[5] ^ v[6])) + K512[i] + w[i])
+        let t2: secret u64 = wrap((rotl(a, 36) ^ rotl(a, 30) ^ rotl(a, 25)) + (a & v[1] | v[2] & (a | v[1])))
+        v[7] = v[6]
+        v[6] = v[5]
+        v[5] = e
+        v[4] = wrap(v[3] + t1)
+        v[3] = v[2]
+        v[2] = v[1]
+        v[1] = a
+        v[0] = wrap(t1 + t2)
+    }
+    for i in 0..8 { h[i] = wrap(h[i] + v[i]) }
+}
+fn sha512_add(mut s: Sha512, data: []secret u8) {
+    s.total = wrap(s.total + data.len)
+    var i: nat = 0
+    while i < data.len {
+        if s.n == 0 {
+            while i + 128 <= data.len {
+                sha512_block(mut s.h, data[i..i + 128])
+                i += 128
+            }
+            if i >= data.len { return }
+        }
+        let k = s.n
+        s.buf[k] = data[i]
+        i += 1
+        if k == 127 {
+            let b = copy(s.buf)
+            sha512_block(mut s.h, b)
+            s.n = 0
+        } else { s.n = k + 1 }
+    }
+}
+fn sha512_end(mut s: Sha512, mut out: [64]secret u8) {
+    let bits: u64 = wrap(s.total * 8)
+    sha512_add(mut s, "\x80")
+    while s.n != 112 { sha512_add(mut s, "\0") }
+    sha512_add(mut s, "\0\0\0\0\0\0\0\0")
+    var l: [8]u8 = zero
+    for i in 0..8 { l[i] = bits >> (56 - i * 8) & 255 }
+    sha512_add(mut s, l)
+    for i in 0..64 { out[i] = s.h[i / 8] >> (56 - i % 8 * 8) & 255 }
+}
+
+// Public digest of public data (certificates): 256, 384 or 512 bits.
+enum Hash { S256, S384, S512 }
+fn hash_size(h: Hash) -> 32..=64 {
+    return match h {
+        Hash.S256 => 32
+        Hash.S384 => 48
+        Hash.S512 => 64
+    }
+}
+fn digest(h: Hash, a: []u8, b: []u8, mut out: [64]u8) {
+    if h == Hash.S256 {
+        var s: Sha256 = zero
+        var o: Key32 = zero
+        sha256_init(mut s)
+        sha256_add(mut s, a)
+        sha256_add(mut s, b)
+        sha256_end(mut s, mut o)
+        for i in 0..32 { out[i] = reveal(o[i]) }
+    } else {
+        var s: Sha512 = zero
+        var o: [64]secret u8 = zero
+        sha512_init(mut s, if h == Hash.S384 { 384 } else { 512 })
+        sha512_add(mut s, a)
+        sha512_add(mut s, b)
+        sha512_end(mut s, mut o)
+        for i in 0..64 { out[i] = reveal(o[i]) }
+    }
+}
+
+// ================================================================ HMAC and HKDF (SHA-256)
+fn hmac(key: Key32, a: []secret u8, b: []secret u8, c: []secret u8, mut out: Key32) {
+    var pad: [64]secret u8 = zero
+    var s: Sha256 = zero
+    for i in 0..64 { pad[i] = 0x36 }
+    for i in 0..32 { pad[i] = key[i] ^ 0x36 }
+    sha256_init(mut s)
+    sha256_add(mut s, pad)
+    sha256_add(mut s, a)
+    sha256_add(mut s, b)
+    sha256_add(mut s, c)
+    var inner: Key32 = zero
+    sha256_end(mut s, mut inner)
+    for i in 0..64 { pad[i] = 0x5C }
+    for i in 0..32 { pad[i] = key[i] ^ 0x5C }
+    sha256_init(mut s)
+    sha256_add(mut s, pad)
+    sha256_add(mut s, inner)
+    sha256_end(mut s, mut out)
+    wipe(mut pad)
+    wipe(mut inner)
+    wipe(mut s)
+}
+// TLS 1.3 labels: 32 bytes at most per call.
+fn expand_label(key: Key32, label: str, context: []u8, mut out: []secret u8) {
+    var info: [80]u8 = zero
+    info[1] = clamp(out.len)
+    info[2] = clamp(label.len + 6)
+    var n: 0..=80 = 3
+    for c in "tls13 " {
+        if n < 80 {
+            info[n] = c
+            n += 1
+        }
+    }
+    for c in label {
+        if n < 80 {
+            info[n] = c
+            n += 1
+        }
+    }
+    if n < 80 {
+        info[n] = clamp(context.len)
+        n += 1
+    }
+    var t: Key32 = zero
+    hmac(key, info[0..n], context, "\x01", mut t)
+    for i in 0..min(out.len, 32) { out[i] = t[i] }
+    wipe(mut t)
+}
+
+// ================================================================ ChaCha20: four blocks at a time (vectorised)
+type Lanes = [16][4]secret u32
+
+fn quarter(mut x: Lanes, a: 0..16, b: 0..16, c: 0..16, d: 0..16) {
+    for i in 0..4 { x[a][i] = wrap(x[a][i] + x[b][i]) }
+    for i in 0..4 { x[d][i] = rotl(x[d][i] ^ x[a][i], 16) }
+    for i in 0..4 { x[c][i] = wrap(x[c][i] + x[d][i]) }
+    for i in 0..4 { x[b][i] = rotl(x[b][i] ^ x[c][i], 12) }
+    for i in 0..4 { x[a][i] = wrap(x[a][i] + x[b][i]) }
+    for i in 0..4 { x[d][i] = rotl(x[d][i] ^ x[a][i], 8) }
+    for i in 0..4 { x[c][i] = wrap(x[c][i] + x[d][i]) }
+    for i in 0..4 { x[b][i] = rotl(x[b][i] ^ x[c][i], 7) }
+}
+fn chacha_blocks(key: Key32, nonce: [12]secret u8, counter: u32, mut out: [256]secret u8) {
+    var s: Lanes = zero
+    for i in 0..4 {
+        s[0][i] = 0x61707865
+        s[1][i] = 0x3320646E
+        s[2][i] = 0x79622D32
+        s[3][i] = 0x6B206574
+        for k in 0..8 { s[4 + k][i] = key[k * 4] | key[k * 4 + 1] << 8 | key[k * 4 + 2] << 16 | key[k * 4 + 3] << 24 }
+        s[12][i] = wrap(counter + i)
+        for k in 0..3 { s[13 + k][i] = nonce[k * 4] | nonce[k * 4 + 1] << 8 | nonce[k * 4 + 2] << 16 | nonce[k * 4 + 3] << 24 }
+    }
+    var x = s
+    for _ in 0..10 {
+        quarter(mut x, 0, 4, 8, 12)
+        quarter(mut x, 1, 5, 9, 13)
+        quarter(mut x, 2, 6, 10, 14)
+        quarter(mut x, 3, 7, 11, 15)
+        quarter(mut x, 0, 5, 10, 15)
+        quarter(mut x, 1, 6, 11, 12)
+        quarter(mut x, 2, 7, 8, 13)
+        quarter(mut x, 3, 4, 9, 14)
+    }
+    for b in 0..4 {
+        for w in 0..16 {
+            let v: secret u32 = wrap(x[w][b] + s[w][b])
+            out[b * 64 + w * 4] = v & 255
+            out[b * 64 + w * 4 + 1] = v >> 8 & 255
+            out[b * 64 + w * 4 + 2] = v >> 16 & 255
+            out[b * 64 + w * 4 + 3] = v >> 24
+        }
+    }
+}
+fn xor_into(mut d: []secret u8, k: [256]secret u8) { for i in 0..min(d.len, 256) { d[i] = d[i] ^ k[i] } }
+fn chacha_xor(key: Key32, nonce: [12]secret u8, start: u32, mut data: []secret u8) {
+    var ks: [256]secret u8 = zero
+    var counter: u32 = start
+    var pos = 0
+    while pos < data.len {
+        chacha_blocks(key, nonce, counter, mut ks)
+        let end = min(pos + 256, data.len)
+        xor_into(mut data[pos..end], ks)
+        counter = wrap(counter + 4)
+        pos += 256
+    }
+    wipe(mut ks)
+}
+
+// ================================================================ Poly1305: three limbs of 44, 44 and 42 bits
+struct Poly { r: [3]secret 0..0x100000000000, h: [3]secret 0..0x200000000000, s: [2]secret u64, buf: [16]secret u8, n: 0..16 }
+
+fn load64(b: []secret u8, at: nat) -> secret u64 {
+    var v: secret u64 = 0
+    for i in 0..8 { v = v | wrap((b[at + i] else 0) << (i * 8), u64) }
+    return v
+}
+fn poly_init(mut p: Poly, key: Key32) {
+    let t0 = load64(key, 0)
+    let t1 = load64(key, 8)
+    p.r[0] = t0 & 0xFFC0FFFFFFF
+    p.r[1] = (t0 >> 44 | wrap(t1 << 20, u64)) & 0xFFFFFC0FFFF
+    p.r[2] = t1 >> 24 & 0xFFFFFFC0F
+    p.h = zero
+    p.s[0] = load64(key, 16)
+    p.s[1] = load64(key, 24)
+    p.n = 0
+}
+fn poly_block(mut p: Poly, b: []secret u8, top: 0..=1) {
+    if b.len < 16 { return }
+    let t0 = b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24 | b[4] << 32 | b[5] << 40 | b[6] << 48 | b[7] << 56
+    let t1 = b[8] | b[9] << 8 | b[10] << 16 | b[11] << 24 | b[12] << 32 | b[13] << 40 | b[14] << 48 | b[15] << 56
+    let mask = 0xFFFFFFFFFFF
+    let h0 = p.h[0] + (t0 & mask)
+    let h1 = p.h[1] + ((t0 >> 44 | wrap(t1 << 20, u64)) & mask)
+    let h2 = p.h[2] + (t1 >> 24 & 0x3FFFFFFFFFF | top << 40)
+    let r0 = p.r[0]
+    let r1 = p.r[1]
+    let r2 = p.r[2]
+    let d0 = h0 * r0 + h1 * (r2 * 20) + h2 * (r1 * 20)
+    let d1 = h0 * r1 + h1 * r0 + h2 * (r2 * 20) + (d0 >> 44)
+    let d2 = h0 * r2 + h1 * r1 + h2 * r0 + (d1 >> 44)
+    let c = (d2 >> 42) * 5 + (d0 & mask)
+    p.h[0] = c & mask
+    p.h[1] = (d1 & mask) + (c >> 44 & mask)
+    p.h[2] = d2 & 0x3FFFFFFFFFF
+}
+fn poly_add(mut p: Poly, data: []secret u8) {
+    var i: nat = 0
+    while i < data.len {
+        if p.n == 0 {
+            while i + 16 <= data.len {
+                poly_block(mut p, data[i..i + 16], 1)
+                i += 16
+            }
+            if i >= data.len { return }
+        }
+        let k = p.n
+        p.buf[k] = data[i]
+        i += 1
+        if k == 15 {
+            let b = copy(p.buf)
+            poly_block(mut p, b, 1)
+            p.n = 0
+        } else { p.n = k + 1 }
+    }
+}
+// Pads with zeros up to a multiple of 16 (AEAD rule).
+fn poly_pad(mut p: Poly) { while p.n != 0 { poly_add(mut p, "\0") } }
+fn poly_end(mut p: Poly, mut tag: [16]secret u8) {
+    if p.n > 0 {
+        let k = p.n
+        p.buf[k] = 1
+        for i in k + 1..16 { p.buf[i] = 0 }
+        let b = copy(p.buf)
+        poly_block(mut p, b, 0)
+    }
+    let mask = 0xFFFFFFFFFFF
+    var h0: secret u64 = p.h[0]
+    var h1: secret u64 = p.h[1]
+    var h2: secret u64 = p.h[2]
+    for _ in 0..3 {
+        h1 = wrap(h1 + (h0 >> 44))
+        h0 = h0 & mask
+        h2 = wrap(h2 + (h1 >> 44))
+        h1 = h1 & mask
+        h0 = wrap(h0 + (h2 >> 42) * 5)
+        h2 = h2 & 0x3FFFFFFFFFF
+    }
+    // subtracts p if h >= p, without a branch
+    let g0: secret u64 = wrap(h0 + 5)
+    let g1: secret u64 = wrap(h1 + (g0 >> 44))
+    let g2: secret u64 = wrap(h2 + (g1 >> 44) - 0x40000000000)
+    let m: secret u64 = wrap((g2 >> 63) - 1)
+    h0 = h0 & wrap(~m, u64) | g0 & mask & m
+    h1 = h1 & wrap(~m, u64) | g1 & mask & m
+    h2 = h2 & wrap(~m, u64) | g2 & 0x3FFFFFFFFFF & m
+    let lo = (h0 | wrap(h1 << 44, u64)) + p.s[0]
+    let hi: secret u64 = wrap((h1 >> 20 | wrap(h2 << 24, u64)) + p.s[1] + (lo >> 64))
+    for i in 0..8 {
+        tag[i] = lo >> (i * 8) & 255
+        tag[8 + i] = hi >> (i * 8) & 255
+    }
+    wipe(mut p)
+}
+
+// ================================================================ ChaCha20-Poly1305 (RFC 8439)
+fn aead_tag(key: Key32, nonce: [12]secret u8, aad: []u8, data: []secret u8, mut tag: [16]secret u8) {
+    var ks: [256]secret u8 = zero
+    chacha_blocks(key, nonce, 0, mut ks)
+    var pk: Key32 = zero
+    for i in 0..32 { pk[i] = ks[i] }
+    var p: Poly = zero
+    poly_init(mut p, pk)
+    poly_add(mut p, aad)
+    poly_pad(mut p)
+    poly_add(mut p, data)
+    poly_pad(mut p)
+    var l: [16]u8 = zero
+    for i in 0..8 {
+        l[i] = aad.len >> (i * 8) & 255
+        l[8 + i] = data.len >> (i * 8) & 255
+    }
+    poly_add(mut p, l)
+    poly_end(mut p, mut tag)
+    wipe(mut ks)
+    wipe(mut pk)
+}
+fn aead_seal(key: Key32, nonce: [12]secret u8, aad: []u8, mut data: []secret u8, mut tag: [16]secret u8) {
+    chacha_xor(key, nonce, 1, mut data)
+    aead_tag(key, nonce, aad, data, mut tag)
+}
+// Checks first, decrypts afterwards: forged data is never read.
+fn aead_open(key: Key32, nonce: [12]secret u8, aad: []u8, mut data: []secret u8, tag: [16]u8) -> bool {
+    var want: [16]secret u8 = zero
+    aead_tag(key, nonce, aad, data, mut want)
+    var diff: secret u8 = 0
+    for i in 0..16 { diff = diff | want[i] ^ tag[i] }
+    if reveal(diff) != 0 { return false }
+    chacha_xor(key, nonce, 1, mut data)
+    return true
+}
+
+// ================================================================ X25519: five limbs of 51 bits
+// Tight: after reduction; Loose: after an addition. The types prove that no product overflows.
+type Tight = secret 0..0x10000000000000
+type Loose = secret 0..0x40000000000000
+type Fe = [5]secret 0..0x10000000000000
+type Fl = [5]secret 0..0x40000000000000
+const M51 = 0x7FFFFFFFFFFFF
+
+fn fe_carry(mut o: Fe, r0: secret u128, r1: secret u128, r2: secret u128, r3: secret u128, r4: secret u128) {
+    let a1: secret u128 = wrap(r1 + (r0 >> 51))
+    let a2: secret u128 = wrap(r2 + (a1 >> 51))
+    let a3: secret u128 = wrap(r3 + (a2 >> 51))
+    let a4: secret u128 = wrap(r4 + (a3 >> 51))
+    let c0 = (r0 & M51) + wrap(a4 >> 51, u64) * 19
+    let c1 = (a1 & M51) + (c0 >> 51 & M51)
+    o[0] = c0 & M51
+    o[1] = c1 & M51
+    o[2] = (a2 & M51) + (c1 >> 51)
+    o[3] = a3 & M51
+    o[4] = a4 & M51
+}
+fn fe_mul(mut o: Fe, a: Fl, b: Fl) {
+    let b1 = b[1] * 19
+    let b2 = b[2] * 19
+    let b3 = b[3] * 19
+    let b4 = b[4] * 19
+    fe_carry(mut o,
+        a[0] * b[0] + a[1] * b4 + a[2] * b3 + a[3] * b2 + a[4] * b1,
+        a[0] * b[1] + a[1] * b[0] + a[2] * b4 + a[3] * b3 + a[4] * b2,
+        a[0] * b[2] + a[1] * b[1] + a[2] * b[0] + a[3] * b4 + a[4] * b3,
+        a[0] * b[3] + a[1] * b[2] + a[2] * b[1] + a[3] * b[0] + a[4] * b4,
+        a[0] * b[4] + a[1] * b[3] + a[2] * b[2] + a[3] * b[1] + a[4] * b[0])
+}
+fn loose(a: Fe) -> Fl {
+    var o: Fl = zero
+    for i in 0..5 { o[i] = a[i] }
+    return o
+}
+fn fe_add(a: Fe, b: Fe) -> Fl {
+    var o: Fl = zero
+    for i in 0..5 { o[i] = a[i] + b[i] }
+    return o
+}
+fn fe_sub(a: Fe, b: Fe) -> Fl {                        // a + 4p - b, never negative
+    var o: Fl = zero
+    o[0] = a[0] + 0x1FFFFFFFFFFFB4 - b[0]
+    for i in 1..5 { o[i] = a[i] + 0x1FFFFFFFFFFFFC - b[i] }
+    return o
+}
+fn fe_swap(bit: secret 0..=1, mut a: Fe, mut b: Fe) {
+    let m: secret u64 = wrap(0 - bit)
+    for i in 0..5 {
+        let t = m & (a[i] ^ b[i])
+        a[i] = (a[i] ^ t) & 0xFFFFFFFFFFFFF
+        b[i] = (b[i] ^ t) & 0xFFFFFFFFFFFFF
+    }
+}
+fn fe_square_times(mut o: Fe, a: Fe, n: 1..=100) {
+    var t = a
+    for _ in 0..n { fe_mul(mut t, loose(t), loose(t)) }
+    o = t
+}
+fn fe_invert(mut o: Fe, z: Fe) {                       // z^(p-2)
+    var a: Fe = zero
+    var b: Fe = zero
+    var c: Fe = zero
+    var t: Fe = zero
+    fe_square_times(mut a, z, 1)
+    fe_square_times(mut t, a, 2)
+    fe_mul(mut b, loose(t), loose(z))                  // 9
+    fe_mul(mut a, loose(b), loose(a))                  // 11
+    fe_square_times(mut t, a, 1)
+    fe_mul(mut b, loose(t), loose(b))                  // 2^5 - 1
+    fe_square_times(mut t, b, 5)
+    fe_mul(mut b, loose(t), loose(b))                  // 2^10 - 1
+    fe_square_times(mut t, b, 10)
+    fe_mul(mut c, loose(t), loose(b))                  // 2^20 - 1
+    fe_square_times(mut t, c, 20)
+    fe_mul(mut t, loose(t), loose(c))                  // 2^40 - 1
+    fe_square_times(mut t, copy(t), 10)
+    fe_mul(mut b, loose(t), loose(b))                  // 2^50 - 1
+    fe_square_times(mut t, b, 50)
+    fe_mul(mut c, loose(t), loose(b))                  // 2^100 - 1
+    fe_square_times(mut t, c, 100)
+    fe_mul(mut t, loose(t), loose(c))                  // 2^200 - 1
+    fe_square_times(mut t, copy(t), 50)
+    fe_mul(mut t, loose(t), loose(b))                  // 2^250 - 1
+    fe_square_times(mut t, copy(t), 5)
+    fe_mul(mut o, loose(t), loose(a))
+}
+fn x25519(scalar: Key32, point: [32]u8, mut out: Key32) {
+    var k = scalar
+    k[0] = k[0] & 248
+    k[31] = k[31] & 127 | 64
+    let p: Key32 = point
+    let w0 = load64(p, 0)
+    let w1 = load64(p, 8)
+    let w2 = load64(p, 16)
+    let w3 = load64(p, 24)
+    var x1: Fe = zero
+    x1[0] = w0 & M51
+    x1[1] = (w0 >> 51 | wrap(w1 << 13, u64)) & M51
+    x1[2] = (w1 >> 38 | wrap(w2 << 26, u64)) & M51
+    x1[3] = (w2 >> 25 | wrap(w3 << 39, u64)) & M51
+    x1[4] = w3 >> 12 & M51
+    var x2: Fe = zero
+    var z2: Fe = zero
+    var x3 = x1
+    var z3: Fe = zero
+    x2[0] = 1
+    z3[0] = 1
+    var last: secret 0..=1 = 0
+    for t in reversed 0..255 {
+        let bit = k[t / 8] >> (t % 8) & 1
+        fe_swap(last ^ bit, mut x2, mut x3)
+        fe_swap(last ^ bit, mut z2, mut z3)
+        last = bit
+        let a = fe_add(x2, z2)
+        let b = fe_sub(x2, z2)
+        let c = fe_add(x3, z3)
+        let d = fe_sub(x3, z3)
+        var da: Fe = zero
+        var cb: Fe = zero
+        var aa: Fe = zero
+        var bb: Fe = zero
+        fe_mul(mut da, d, a)
+        fe_mul(mut cb, c, b)
+        fe_mul(mut aa, a, a)
+        fe_mul(mut bb, b, b)
+        let s = fe_add(da, cb)
+        fe_mul(mut x3, s, s)
+        let f = fe_sub(da, cb)
+        fe_mul(mut da, f, f)
+        fe_mul(mut z3, loose(da), loose(x1))
+        fe_mul(mut x2, loose(aa), loose(bb))
+        let e = fe_sub(aa, bb)
+        var a24: Fl = zero
+        a24[0] = 121665
+        fe_mul(mut cb, e, a24)
+        fe_mul(mut z2, e, fe_add(aa, cb))
+    }
+    fe_swap(last, mut x2, mut x3)
+    fe_swap(last, mut z2, mut z3)
+    var inv: Fe = zero
+    fe_invert(mut inv, z2)
+    fe_mul(mut x2, loose(x2), loose(inv))
+    fe_bytes(x2, mut out)
+    wipe(mut k)
+    wipe(mut inv)
+    wipe(mut x2)
+    wipe(mut z2)
+}
+fn fe_bytes(a: Fe, mut out: Key32) {
+    var h: [5]secret u64 = zero
+    for i in 0..5 { h[i] = a[i] }
+    for _ in 0..2 {
+        for i in 0..4 {
+            h[i + 1] = wrap(h[i + 1] + (h[i] >> 51))
+            h[i] = h[i] & M51
+        }
+        h[0] = wrap(h[0] + (h[4] >> 51) * 19)
+        h[4] = h[4] & M51
+    }
+    var q: secret u64 = wrap(h[0] + 19, u64) >> 51
+    for i in 1..5 { q = wrap(h[i] + q, u64) >> 51 }
+    h[0] = wrap(h[0] + q * 19)
+    for i in 0..4 {
+        h[i + 1] = wrap(h[i + 1] + (h[i] >> 51))
+        h[i] = h[i] & M51
+    }
+    h[4] = h[4] & M51
+    var w: [4]secret u64 = zero
+    for i in 0..4 { w[i] = h[i] >> (i * 13) | wrap(h[i + 1] << (51 - i * 13), u64) }
+    for i in 0..32 { out[i] = w[i / 8] >> (i % 8 * 8) & 255 }
+}
+
+// ================================================================ Large public numbers (signature checking)
+// Montgomery on 64-bit words. a*b + t + c <= 2^128 - 1: the compiler proves exactly that.
+type Big = [64]u64
+struct Mod { n: 1..=64, m: Big, inv: u64, rr: Big }
+
+fn big_less(a: Big, b: Big, n: 1..=64) -> bool {
+    for i in reversed 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    return false
+}
+fn big_zero(a: Big, n: 1..=64) -> bool {
+    for i in 0..n { if a[i] != 0 { return false } }
+    return true
+}
+fn big_equal(a: Big, b: Big, n: 1..=64) -> bool {
+    for i in 0..n { if a[i] != b[i] { return false } }
+    return true
+}
+fn big_sub(mut a: Big, b: Big, n: 1..=64) {
+    var borrow: 0..=1 = 0
+    for i in 0..n {
+        let d = a[i] - b[i] - borrow
+        borrow = if d < 0 { 1 } else { 0 }
+        a[i] = wrap(d)
+    }
+}
+fn mod_add(mut o: Big, a: Big, b: Big, m: Mod) {
+    var carry: 0..=1 = 0
+    var r: Big = zero
+    for i in 0..m.n {
+        let s = a[i] + b[i] + carry
+        r[i] = wrap(s)
+        carry = s >> 64
+    }
+    if carry == 1 or not big_less(r, m.m, m.n) { big_sub(mut r, m.m, m.n) }
+    o = r
+}
+fn mod_sub(mut o: Big, a: Big, b: Big, m: Mod) {
+    var r = a
+    if big_less(a, b, m.n) {
+        var t = m.m
+        big_sub(mut t, b, m.n)
+        mod_add(mut r, a, t, m)
+    } else { big_sub(mut r, b, m.n) }
+    o = r
+}
+fn mod_mul(mut o: Big, a: Big, b: Big, m: Mod) {
+    var t: [66]u64 = zero
+    let n = m.n
+    for i in 0..n {
+        var c: u64 = 0
+        let x = a[i]
+        for j in 0..n {
+            let p = x * b[j] + t[j] + c
+            t[j] = wrap(p)
+            c = p >> 64
+        }
+        let s = t[n] + c
+        t[n] = wrap(s)
+        t[n + 1] = s >> 64
+        let q: u64 = wrap(t[0] * m.inv)
+        var k: u64 = q * m.m[0] + t[0] >> 64
+        for j in 1..n {
+            let p = q * m.m[j] + t[j] + k
+            t[j - 1] = wrap(p)
+            k = p >> 64
+        }
+        let u = t[n] + k
+        t[n - 1] = wrap(u)
+        t[n] = wrap(t[n + 1] + (u >> 64))
+    }
+    for i in 0..n { o[i] = t[i] }
+    if t[n] != 0 or not big_less(o, m.m, n) { big_sub(mut o, m.m, n) }
+}
+// Prepares an odd modulus; none if it is invalid.
+fn mod_init(mut m: Mod, value: Big, n: 1..=64) -> bool {
+    m.n = n
+    m.m = value
+    if value[0] & 1 == 0 or value[n - 1] == 0 { return false }
+    var x: u64 = 1
+    for _ in 0..6 { x = wrap(x * (2 - value[0] * x)) }
+    m.inv = wrap(0 - x)
+    // R mod m (R = 2^(64 n)), then R * 2^n by doublings, then six squarings: R * 2^(64 n) = R^2
+    var r: Big = zero
+    r[0] = 1
+    if not big_less(r, value, n) { return false }
+    let spare: 0..64 = clamp(clz(value[n - 1]))
+    r = zero
+    big_sub(mut r, value, n)               // 2^(64 n) - m: the carry drops
+    if spare > 0 {                         // modulus shorter than its words: start from 2^bits - m
+        for i in 0..n { r[i] = if i == n - 1 { r[i] & (1 << (64 - spare)) - 1 } else { r[i] } }
+        for _ in 0..spare { mod_add(mut r, copy(r), copy(r), m) }
+    }
+    for _ in 0..n { mod_add(mut r, copy(r), copy(r), m) }
+    for _ in 0..6 { mod_mul(mut r, copy(r), copy(r), m) }
+    m.rr = r
+    return true
+}
+fn mod_enter(mut o: Big, a: Big, m: Mod) { mod_mul(mut o, a, m.rr, m) }
+fn mod_leave(mut o: Big, a: Big, m: Mod) {
+    var one: Big = zero
+    one[0] = 1
+    mod_mul(mut o, a, one, m)
+}
+fn big_load(mut o: Big, b: []u8) -> bool {             // big-endian
+    o = zero
+    for i in 0..b.len {
+        let c = b[b.len - 1 - i]
+        let w = i / 8
+        if w < 64 { o[w] = o[w] | c << (i % 8 * 8) } else if c != 0 { return false }
+    }
+    return true
+}
+
+// ================================================================ RSA: PKCS#1 v1.5 and PSS verification
+fn rsa_open(modulus: []u8, exponent: 3..=0xFFFFFFFF, signature: []u8, mut em: [512]u8) -> 0..=512 {
+    // returns the size of the modulus in bytes, 0 if invalid
+    var skip = 0
+    while skip < modulus.len and modulus[skip] == 0 { skip += 1 }
+    let size = modulus.len - skip
+    if size < 256 or size > 512 or size % 8 != 0 or signature.len != size or exponent & 1 == 0 { return 0 }
+    var v: Big = zero
+    var s: Big = zero
+    var m: Mod = Mod(n: 1, m: zero, inv: 0, rr: zero)
+    if not big_load(mut v, modulus) or not big_load(mut s, signature) { return 0 }
+    let n: 1..=64 = clamp(size / 8)
+    if not mod_init(mut m, v, n) or not big_less(s, v, n) { return 0 }
+    mod_enter(mut s, copy(s), m)
+    var r = s
+    var top: 0..32 = 31
+    while top > 0 and exponent >> top & 1 == 0 { top -= 1 }
+    for i in reversed 0..top {
+        mod_mul(mut r, copy(r), copy(r), m)
+        if exponent >> i & 1 == 1 { mod_mul(mut r, copy(r), s, m) }
+    }
+    mod_leave(mut r, copy(r), m)
+    for i in 0..size {
+        let k = size - 1 - i
+        if k < 512 and i / 8 < 64 { em[k] = r[i / 8] >> (i % 8 * 8) & 255 }
+    }
+    return size
+}
+const DER256 = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+const DER384 = "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"
+const DER512 = "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40"
+
+fn rsa_pkcs1(modulus: []u8, exponent: 3..=0xFFFFFFFF, h: Hash, dig: [64]u8, signature: []u8) -> bool {
+    var em: [512]u8 = zero
+    let size = rsa_open(modulus, exponent, signature, mut em)
+    if size == 0 { return false }
+    let hl = hash_size(h)
+    let der = match h {
+        Hash.S256 => DER256
+        Hash.S384 => DER384
+        Hash.S512 => DER512
+    }
+    let fixed = hl + der.len
+    if fixed + 11 > size { return false }
+    let z = size - fixed - 1                           // compares the whole message, never parses it
+    for i in 0..size {
+        let want = if i == 0 or i == z { 0 } else if i == 1 { 1 } else if i < z { 255 } else if i < z + 1 + der.len { der[i - z - 1] else 0 } else { dig[i - z - 1 - der.len] else 0 }
+        if em[i] != want { return false }
+    }
+    return true
+}
+fn rsa_pss(modulus: []u8, exponent: 3..=0xFFFFFFFF, h: Hash, dig: [64]u8, signature: []u8) -> bool {
+    var em: [512]u8 = zero
+    let size = rsa_open(modulus, exponent, signature, mut em)
+    let hl = hash_size(h)
+    if size < hl * 2 + 2 or em[size - 1] != 0xBC { return false }
+    let db = size - hl - 1                             // the modulus has a whole number of bytes: the first bit is zero
+    if em[0] & 128 != 0 { return false }
+    var seed: [64]u8 = zero
+    for i in 0..hl { if db + i < em.len { seed[i] = em[db + i] } }
+    var block: [64]u8 = zero
+    var count: [4]u8 = zero
+    for i in 0..db {
+        if i % hl == 0 {
+            count[2] = i / hl >> 8 & 255
+            count[3] = i / hl & 255
+            digest(h, seed[0..hl], count, mut block)
+        }
+        em[i] = em[i] ^ block[i % hl]
+    }
+    em[0] = em[0] & 127
+    let salt = db - hl                                 // salt of the same size as the digest (TLS 1.3)
+    if salt < 1 { return false }
+    for i in 0..salt - 1 { if em[i] != 0 { return false } }
+    if em[salt - 1] != 1 { return false }
+    var m: [136]u8 = zero
+    for i in 0..hl {
+        m[8 + i] = dig[i]
+        m[8 + hl + i] = em[salt + i]
+    }
+    digest(h, m[0..8 + hl * 2], "", mut block)
+    for i in 0..hl { if block[i] != seed[i] { return false } }
+    return true
+}
+
+// ================================================================ ECDSA on P-256 and P-384 (verification)
+// Six words are enough: short numbers, cheap copies. Public data: the time may depend on the values.
+type Fw = [6]u64
+type Fn6 = 4..=6
+struct Prime { n: Fn6, m: Fw, inv: u64, rr: Fw }
+struct Jac { x: Fw, y: Fw, z: Fw }                     // z = 0: point at infinity
+struct Curve { p: Prime, q: Prime, b: Fw, g: [32]Jac, ready: bool }        // g: 1G, 3G, 5G ... 63G
+
+var curve256: Curve = Curve(p: Prime(n: 4, m: zero, inv: 0, rr: zero), q: Prime(n: 4, m: zero, inv: 0, rr: zero), b: zero, g: zero, ready: false)
+var curve384: Curve = Curve(p: Prime(n: 6, m: zero, inv: 0, rr: zero), q: Prime(n: 6, m: zero, inv: 0, rr: zero), b: zero, g: zero, ready: false)
+
+fn fw_less(a: Fw, b: Fw, n: Fn6) -> bool {
+    for i in reversed 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    return false
+}
+fn fw_zero(a: Fw) -> bool { return a[0] | a[1] | a[2] | a[3] | a[4] | a[5] == 0 }
+fn fw_equal(a: Fw, b: Fw) -> bool { return a[0] ^ b[0] | a[1] ^ b[1] | a[2] ^ b[2] | a[3] ^ b[3] | a[4] ^ b[4] | a[5] ^ b[5] == 0 }
+fn fw_sub_raw(mut a: Fw, b: Fw, n: Fn6) -> 0..=1 {
+    var borrow: 0..=1 = 0
+    for i in 0..n {
+        let d = a[i] - b[i] - borrow
+        borrow = if d < 0 { 1 } else { 0 }
+        a[i] = wrap(d)
+    }
+    return borrow
+}
+fn fw_add(mut o: Fw, a: Fw, b: Fw, m: Prime) {
+    var r: Fw = zero
+    var carry: 0..=1 = 0
+    for i in 0..m.n {
+        let s = a[i] + b[i] + carry
+        r[i] = wrap(s)
+        carry = s >> 64
+    }
+    var t = r
+    let under = fw_sub_raw(mut t, m.m, m.n)
+    o = if carry == 1 or under == 0 { t } else { r }
+}
+fn fw_sub(mut o: Fw, a: Fw, b: Fw, m: Prime) {
+    var r = a
+    if fw_sub_raw(mut r, b, m.n) == 1 {    // negative: adds the modulus
+        var carry: 0..=1 = 0
+        for i in 0..m.n {
+            let s = r[i] + m.m[i] + carry
+            r[i] = wrap(s)
+            carry = s >> 64
+        }
+    }
+    o = r
+}
+fn fw_mul(mut o: Fw, a: Fw, b: Fw, m: Prime) { if m.n == 4 { fw_mul4(mut o, a, b, m) } else { fw_mul_any(mut o, a, b, m) } }
+// Four-word Montgomery, unrolled: the case of P-256.
+fn fw_mul4(mut o: Fw, a: Fw, b: Fw, m: Prime) {
+    var t0: u64 = 0
+    var t1: u64 = 0
+    var t2: u64 = 0
+    var t3: u64 = 0
+    var t4: u64 = 0
+    let m0 = m.m[0]
+    let m1 = m.m[1]
+    let m2 = m.m[2]
+    let m3 = m.m[3]
+    for i in 0..4 {
+        let x = a[i]
+        let p0 = x * b[0] + t0
+        let p1 = x * b[1] + t1 + (p0 >> 64)
+        let p2 = x * b[2] + t2 + (p1 >> 64)
+        let p3 = x * b[3] + t3 + (p2 >> 64)
+        let p4 = t4 + (p3 >> 64)
+        let q: u64 = wrap(wrap(p0, u64) * m.inv)
+        let c0 = q * m0 + wrap(p0, u64) >> 64
+        let r1 = q * m1 + wrap(p1, u64) + c0
+        let r2 = q * m2 + wrap(p2, u64) + (r1 >> 64)
+        let r3 = q * m3 + wrap(p3, u64) + (r2 >> 64)
+        let r4 = p4 + (r3 >> 64)
+        t0 = wrap(r1)
+        t1 = wrap(r2)
+        t2 = wrap(r3)
+        t3 = wrap(r4)
+        t4 = wrap(r4 >> 64)
+    }
+    var r: Fw = zero
+    r[0] = t0
+    r[1] = t1
+    r[2] = t2
+    r[3] = t3
+    var u = r
+    let under = fw_sub_raw(mut u, m.m, 4)
+    o = if t4 != 0 or under == 0 { u } else { r }
+}
+fn fw_mul_any(mut o: Fw, a: Fw, b: Fw, m: Prime) {
+    var t: [8]u64 = zero
+    let n = m.n
+    for i in 0..n {
+        var c: u64 = 0
+        let x = a[i]
+        for j in 0..n {
+            let p = x * b[j] + t[j] + c
+            t[j] = wrap(p)
+            c = p >> 64
+        }
+        let s = t[n] + c
+        t[n] = wrap(s)
+        t[n + 1] = s >> 64
+        let q: u64 = wrap(t[0] * m.inv)
+        var k: u64 = q * m.m[0] + t[0] >> 64
+        for j in 1..n {
+            let p = q * m.m[j] + t[j] + k
+            t[j - 1] = wrap(p)
+            k = p >> 64
+        }
+        let u = t[n] + k
+        t[n - 1] = wrap(u)
+        t[n] = wrap(t[n + 1] + (u >> 64))
+    }
+    var r: Fw = zero
+    for i in 0..n { r[i] = t[i] }
+    var u = r
+    let under = fw_sub_raw(mut u, m.m, n)
+    o = if t[n] != 0 or under == 0 { u } else { r }
+}
+fn fw_enter(mut o: Fw, a: Fw, m: Prime) { fw_mul(mut o, a, m.rr, m) }
+fn fw_leave(mut o: Fw, a: Fw, m: Prime) {
+    var one: Fw = zero
+    one[0] = 1
+    fw_mul(mut o, a, one, m)
+}
+fn fw_load(mut o: Fw, b: []u8) -> bool {               // big-endian
+    o = zero
+    for i in 0..b.len {
+        let c = b[b.len - 1 - i]
+        let w = i / 8
+        if w < 6 { o[w] = o[w] | c << (i % 8 * 8) } else if c != 0 { return false }
+    }
+    return true
+}
+fn fw_take(mut o: Fw, a: []u64) {
+    o = zero
+    for i in 0..min(a.len, 6) { o[i] = a[i] }
+}
+fn prime_init(mut f: Prime, value: Fw) {
+    var m: Mod = Mod(n: 1, m: zero, inv: 0, rr: zero)
+    var v: Big = zero
+    for i in 0..6 { v[i] = value[i] }
+    _ = mod_init(mut m, v, f.n)
+    f.m = value
+    f.inv = m.inv
+    for i in 0..6 { f.rr[i] = m.rr[i] }
+}
+fn curve_init(mut c: Curve, p: []u64, q: []u64, b: []u64, gx: []u64, gy: []u64) {
+    var t: Fw = zero
+    fw_take(mut t, p)
+    prime_init(mut c.p, t)
+    fw_take(mut t, q)
+    prime_init(mut c.q, t)
+    let f = copy(c.p)
+    fw_take(mut t, b)
+    fw_enter(mut c.b, t, f)
+    var one = Jac(x: zero, y: zero, z: zero)
+    fw_take(mut t, gx)
+    fw_enter(mut one.x, t, f)
+    fw_take(mut t, gy)
+    fw_enter(mut one.y, t, f)
+    t = zero
+    t[0] = 1
+    fw_enter(mut one.z, t, f)
+    odd_multiples(mut c.g, one, f)
+    c.ready = true
+}
+fn odd_multiples(mut t: []Jac, p: Jac, m: Prime) {     // t[i] = (2i + 1) p
+    var two = p
+    jac_double(mut two, m)
+    var a = p
+    for i in 0..t.len {
+        t[i] = a
+        jac_add(mut a, two, m)
+    }
+}
+fn jac_double(mut a: Jac, m: Prime) {
+    if fw_zero(a.z) { return }
+    var d: Fw = zero
+    var g: Fw = zero
+    var b: Fw = zero
+    var h: Fw = zero
+    var t: Fw = zero
+    fw_mul(mut d, a.z, a.z, m)                         // delta
+    fw_mul(mut g, a.y, a.y, m)                         // gamma
+    fw_mul(mut b, a.x, g, m)                           // beta
+    fw_sub(mut h, a.x, d, m)
+    fw_add(mut t, a.x, d, m)
+    fw_mul(mut h, copy(h), t, m)
+    fw_add(mut t, h, h, m)
+    fw_add(mut h, copy(h), t, m)                       // alpha = 3 (x - d)(x + d)
+    fw_mul(mut t, a.y, a.z, m)
+    fw_add(mut a.z, t, t, m)                           // z = 2 y z
+    fw_add(mut b, copy(b), copy(b), m)
+    fw_add(mut b, copy(b), copy(b), m)                 // 4 beta
+    fw_mul(mut t, h, h, m)
+    fw_sub(mut t, copy(t), b, m)
+    fw_sub(mut a.x, t, b, m)
+    fw_sub(mut t, b, a.x, m)
+    fw_mul(mut t, copy(t), h, m)
+    fw_mul(mut g, copy(g), copy(g), m)
+    for _ in 0..3 { fw_add(mut g, copy(g), copy(g), m) }
+    fw_sub(mut a.y, t, g, m)
+}
+fn jac_add(mut a: Jac, b: Jac, m: Prime) {
+    if fw_zero(b.z) { return }
+    if fw_zero(a.z) {
+        a = b
+        return
+    }
+    var z1: Fw = zero
+    var z2: Fw = zero
+    var u1: Fw = zero
+    var u2: Fw = zero
+    var s1: Fw = zero
+    var s2: Fw = zero
+    fw_mul(mut z1, a.z, a.z, m)
+    fw_mul(mut z2, b.z, b.z, m)
+    fw_mul(mut u1, a.x, z2, m)
+    fw_mul(mut u2, b.x, z1, m)
+    fw_mul(mut s1, z2, b.z, m)
+    fw_mul(mut s1, copy(s1), a.y, m)
+    fw_mul(mut s2, z1, a.z, m)
+    fw_mul(mut s2, copy(s2), b.y, m)
+    if fw_equal(u1, u2) {
+        if fw_equal(s1, s2) { jac_double(mut a, m) } else { a.z = zero }
+        return
+    }
+    var h: Fw = zero
+    var r: Fw = zero
+    var hh: Fw = zero
+    var hhh: Fw = zero
+    var t: Fw = zero
+    fw_sub(mut h, u2, u1, m)
+    fw_sub(mut r, s2, s1, m)
+    fw_mul(mut hh, h, h, m)
+    fw_mul(mut hhh, hh, h, m)
+    fw_mul(mut u1, copy(u1), hh, m)
+    fw_mul(mut t, a.z, b.z, m)
+    fw_mul(mut a.z, t, h, m)
+    fw_mul(mut t, r, r, m)
+    fw_sub(mut t, copy(t), hhh, m)
+    fw_sub(mut t, copy(t), u1, m)
+    fw_sub(mut a.x, t, u1, m)
+    fw_sub(mut t, u1, a.x, m)
+    fw_mul(mut t, copy(t), r, m)
+    fw_mul(mut s1, copy(s1), hhh, m)
+    fw_sub(mut a.y, t, s1, m)
+}
+fn jac_signed(mut a: Jac, b: Jac, minus: bool, m: Prime) {
+    if minus {
+        var c = b
+        fw_sub(mut c.y, zero, b.y, m)
+        jac_add(mut a, c, m)
+    } else { jac_add(mut a, b, m) }
+}
+fn fw_inverse(mut o: Fw, a: Fw, m: Prime) {            // m is prime: a^(m-2), 4 bits at a time
+    var e = m.m
+    var two: Fw = zero
+    two[0] = 2
+    _ = fw_sub_raw(mut e, two, m.n)
+    var pow: [16]Fw = zero                 // pow[k] = a^k, k >= 1
+    pow[1] = a
+    for k in 2..16 { fw_mul(mut pow[k], copy(pow[k - 1]), a, m) }
+    var r: Fw = zero
+    var started = false
+    for i in reversed 0..m.n * 16 {
+        if started { for _ in 0..4 { fw_mul(mut r, copy(r), copy(r), m) } }
+        let k = e[i / 16] >> (i % 16 * 4) & 15
+        if k > 0 {
+            if started { fw_mul(mut r, copy(r), pow[k], m) } else {
+                r = pow[k]
+                started = true
+            }
+        }
+    }
+    o = r
+}
+// Written with odd signed digits, |d| < 2^(w-1), separated by zeros: few additions.
+fn naf(k0: Fw, w: 2..=7, mut d: [400]i8) -> 0..=400 {
+    var k = k0
+    var n: 0..=400 = 0
+    d = zero
+    var spill: 0..=1 = 0                   // at most one bit beyond 384
+    while n < 400 and (spill == 1 or not fw_zero(k)) {
+        if k[0] & 1 == 1 {
+            let v = k[0] & (1 << w) - 1
+            let odd = if v >= 1 << (w - 1) { v - (1 << w) } else { v }
+            d[n] = clamp(odd)
+            if odd > 0 { k[0] = clamp(k[0] - odd) } else {         // k += -odd
+                var carry: u64 = clamp(0 - odd)
+                for i in 0..6 {
+                    let s = k[i] + carry
+                    k[i] = wrap(s)
+                    carry = s >> 64
+                }
+                if carry == 1 { spill = 1 }
+            }
+        }
+        for i in 0..6 { k[i] = k[i] >> 1 | wrap((if i < 5 { k[min(i + 1, 5)] } else { spill }) << 63, u64) }
+        spill = 0
+        n += 1
+    }
+    return n
+}
+fn ecdsa_check(c: Curve, qx: []u8, qy: []u8, dig: []u8, r: []u8, s: []u8) -> bool {
+    let n = c.p.n
+    var x: Fw = zero
+    var y: Fw = zero
+    var rb: Fw = zero
+    var sb: Fw = zero
+    var e: Fw = zero
+    if not fw_load(mut x, qx) or not fw_load(mut y, qy) or not fw_load(mut rb, r) or not fw_load(mut sb, s) { return false }
+    for i in n..6 { if x[i] | y[i] | rb[i] | sb[i] != 0 { return false } }
+    if not fw_less(x, c.p.m, n) or not fw_less(y, c.p.m, n) { return false }
+    if fw_zero(rb) or fw_zero(sb) or not fw_less(rb, c.q.m, n) or not fw_less(sb, c.q.m, n) { return false }
+    _ = fw_load(mut e, dig[0..min(dig.len, n * 8)])
+    if not fw_less(e, c.q.m, n) { _ = fw_sub_raw(mut e, c.q.m, n) }
+    var q = Jac(x: zero, y: zero, z: zero)
+    fw_enter(mut q.x, x, c.p)
+    fw_enter(mut q.y, y, c.p)
+    var one: Fw = zero
+    one[0] = 1
+    fw_enter(mut q.z, one, c.p)
+    // the point must be on the curve: y^2 = x^3 - 3x + b
+    var left: Fw = zero
+    var right: Fw = zero
+    var t: Fw = zero
+    fw_mul(mut left, q.y, q.y, c.p)
+    fw_mul(mut right, q.x, q.x, c.p)
+    fw_mul(mut right, copy(right), q.x, c.p)
+    for _ in 0..3 { fw_sub(mut right, copy(right), q.x, c.p) }
+    fw_add(mut right, copy(right), c.b, c.p)
+    if not fw_equal(left, right) { return false }
+    // u1 = e / s, u2 = r / s
+    var w: Fw = zero
+    fw_enter(mut t, sb, c.q)
+    fw_inverse(mut w, t, c.q)
+    var u1: Fw = zero
+    var u2: Fw = zero
+    fw_mul(mut u1, e, w, c.q)
+    fw_mul(mut u2, rb, w, c.q)
+    // u1 G + u2 Q: a single run of doublings, odd multiples of G computed once and for all
+    var d1: [400]i8 = zero
+    var d2: [400]i8 = zero
+    let n1 = naf(u1, 7, mut d1)
+    let n2 = naf(u2, 5, mut d2)
+    var qs: [8]Jac = zero
+    odd_multiples(mut qs, q, c.p)
+    var a = Jac(x: zero, y: zero, z: zero)
+    for i in reversed 0..max(n1, n2) {
+        jac_double(mut a, c.p)
+        let k1 = d1[i]
+        let k2 = d2[i]
+        if k1 != 0 { jac_signed(mut a, c.g[clamp(abs(k1) / 2, 0..32)], k1 < 0, c.p) }
+        if k2 != 0 { jac_signed(mut a, qs[clamp(abs(k2) / 2, 0..8)], k2 < 0, c.p) }
+    }
+    if fw_zero(a.z) { return false }
+    // x(a) mod q == r
+    fw_inverse(mut t, a.z, c.p)
+    fw_mul(mut t, copy(t), copy(t), c.p)
+    fw_mul(mut t, copy(t), a.x, c.p)
+    fw_leave(mut t, copy(t), c.p)
+    if not fw_less(t, c.q.m, n) { _ = fw_sub_raw(mut t, c.q.m, n) }
+    return fw_equal(t, rb)
+}
+fn ecdsa256(qx: []u8, qy: []u8, dig: []u8, r: []u8, s: []u8) -> bool {
+    if not curve256.ready { curve_init(mut curve256, P256_P, P256_N, P256_B, P256_GX, P256_GY) }
+    return ecdsa_check(curve256, qx, qy, dig, r, s)
+}
+fn ecdsa384(qx: []u8, qy: []u8, dig: []u8, r: []u8, s: []u8) -> bool {
+    if not curve384.ready { curve_init(mut curve384, P384_P, P384_N, P384_B, P384_GX, P384_GY) }
+    return ecdsa_check(curve384, qx, qy, dig, r, s)
+}

@@ -1,0 +1,11 @@
+// Borne: durable memory on a host system, the file `program.keep` in the current directory.
+extern fn keep_read_file(mut buf: []u8) -> i64
+extern fn keep_write_file(buf: []u8) -> i64
+trusted fn keep_open_() {
+    keep_end = clamp(keep_read_file(mut keep_buf))
+    keep_load_()
+}
+trusted fn keep_close_() {
+    keep_save_()
+    _ = keep_write_file(keep_buf[0..keep_at])
+}

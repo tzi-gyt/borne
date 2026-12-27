@@ -1,0 +1,24 @@
+# Lima: limactl start --name=borne lima/borne.yaml
+# An Ubuntu machine with everything needed to compile Borne.
+images:
+- location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+  arch: "x86_64"
+- location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+cpus: 2
+memory: "4GiB"
+disk: "20GiB"
+mounts:
+- location: "~/borne"               # project folder on the Mac, visible at the same path in the machine
+  writable: true
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends clang lld llvm nasm python3 libc6-dev qemu-system-x86
+portForwards:
+- guestPort: 5900
+  hostPort: 5900

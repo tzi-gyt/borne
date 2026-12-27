@@ -1,0 +1,201 @@
+// Borne in Borne: the proof engine, a domain of zones.
+// For each pair of tracked quantities (a, b), the best known bound of a - b. Quantity 0 is always zero.
+const TERMS = 48
+const ZONES = 60
+const INF: i64 = 0x7FFFFFFFFFFFFFFF
+const FAR: i64 = 0x3FFFFFFFFFFFFFFF        // beyond that, only the bounds of the type are kept
+type Tm = 0..=TERMS                        // TERMS: untracked quantity
+type Zi = 0..ZONES
+struct Zone { dead: bool, d: [TERMS][TERMS]i64 }
+// Path of a quantity: variable, then constant fields or indexes
+struct Term { used: bool, owner: u32, path: [3]u32, depth: 0..=3, on: Tm, lo: i128, hi: i128 }
+var zones: [ZONES]Zone = zero              // zone 0: the current state
+var ztop: 1..=ZONES = 1
+var zones_full: bool = false
+var terms: [TERMS]Term = zero
+var term_hi: 1..=TERMS = 1
+var epoch: u32 = 0
+
+fn lim(v: i128) -> i64 { return if v > FAR { INF } else if v < -FAR { -FAR } else { clamp(v) } }
+fn plus(a: i64, b: i64) -> i64 { return if a == INF or b == INF { INF } else { lim(a + b) } }
+fn zero_zone(z: Zi) {
+    zones[z].dead = false
+    for i in 0..TERMS { for j in 0..TERMS { zones[z].d[i][j] = if i == j { 0 } else { INF } } }
+}
+fn zone_get() -> Zi {
+    if ztop >= ZONES {
+        zones_full = true
+        return ZONES - 1
+    }
+    ztop += 1
+    return ztop - 1
+}
+fn zone_copy(to: Zi, from: Zi) {
+    zones[to].dead = zones[from].dead
+    for i in 0..term_hi { for j in 0..term_hi { zones[to].d[i][j] = zones[from].d[i][j] } }
+}
+fn save_zone() -> Zi {
+    let z = zone_get()
+    zone_copy(z, 0)
+    return z
+}
+fn kill_zone(z: Zi) { zones[z].dead = true }
+// to = union of to and from (what holds in both cases)
+fn zone_join(to: Zi, from: Zi) {
+    if zones[from].dead { return }
+    if zones[to].dead {
+        zone_copy(to, from)
+        return
+    }
+    for i in 0..term_hi { for j in 0..term_hi { zones[to].d[i][j] = max(zones[to].d[i][j], zones[from].d[i][j]) } }
+}
+fn zone_same(a: Zi, b: Zi) -> bool {
+    if zones[a].dead != zones[b].dead { return false }
+    for i in 0..term_hi { for j in 0..term_hi { if zones[a].d[i][j] != zones[b].d[i][j] { return false } } }
+    return true
+}
+// a - b <= c, then transitive closure
+fn zone_add(z: Zi, a: Tm, b: Tm, c: i64) {
+    if a >= term_hi or b >= term_hi or a == b or c == INF { return }
+    if a >= TERMS or b >= TERMS { return }
+    if c >= zones[z].d[a][b] { return }
+    let back_ = zones[z].d[b][a]
+    if back_ != INF and back_ + c < 0 { return }           // contradiction: the code is unreachable, nothing to learn
+    for i in 0..term_hi {
+        let x = zones[z].d[i][a]
+        if x == INF { continue }
+        let y = plus(x, c)
+        if y >= zones[z].d[i][b] { continue }
+        for j in 0..term_hi {
+            let w_ = plus(y, zones[z].d[b][j])
+            if w_ < zones[z].d[i][j] { zones[z].d[i][j] = w_ }
+        }
+    }
+}
+fn zone_type(z: Zi, k: Tm) {               // what the type always guarantees
+    if k >= TERMS or k == 0 { return }
+    zone_add(z, k, 0, lim(terms[k].hi))
+    let l = lim(-clamp(terms[k].lo, -0x40000000000000000000000000000000..=0x40000000000000000000000000000000))
+    zone_add(z, 0, k, l)
+}
+fn drop_facts(z: Zi, k: Tm) {
+    if k >= TERMS { return }
+    for i in 0..term_hi { if i != k {
+        zones[z].d[i][k] = INF
+        zones[z].d[k][i] = INF
+    } }
+}
+fn reset_terms() {
+    ztop = 1
+    term_hi = 1
+    for t in 0..TERMS { terms[t] = zero }
+    terms[0].used = true
+    zero_zone(0)
+    epoch = wrap(epoch + 1)
+}
+fn new_term(owner: u32, path: [3]u32, depth: 0..=3, lo: i128, hi: i128) -> Tm {
+    for k in 1..TERMS { if not terms[k].used {
+        terms[k] = Term(used: true, owner: owner, path: path, depth: depth, on: 0, lo: lo, hi: hi)
+        if k >= term_hi {
+            for z in 0..ztop { if z < ZONES {
+                for i in 0..k + 1 {
+                    zones[z].d[i][k] = INF
+                    zones[z].d[k][i] = INF
+                }
+                zones[z].d[k][k] = 0
+            } }
+            term_hi = k + 1
+        }
+        for z in 0..ztop { if z < ZONES {
+            drop_facts(z, k)
+            zone_type(z, k)
+        } }
+        return k
+    } }
+    return TERMS
+}
+fn find_term(owner: u32, path: [3]u32, depth: 0..=3) -> Tm {
+    for k in 1..term_hi {
+        if terms[k].used and terms[k].owner == owner and terms[k].depth == depth {
+            var same = true
+            for i in 0..depth { if terms[k].path[i] != path[i] { same = false } }
+            if same { return k }
+        }
+    }
+    return TERMS
+}
+fn free_term(k: Tm) {                      // nobody refers to it any more: the slot can be reused
+    if k >= TERMS or k == 0 { return }
+    for z in 0..ztop { if z < ZONES { drop_facts(z, k) } }
+    terms[k] = zero
+    for j in 1..term_hi { if terms[j].used and terms[j].on == k { free_other(j) } }
+}
+fn free_other(k: Tm) {
+    if k >= TERMS or k == 0 { return }
+    for z in 0..ztop { if z < ZONES { drop_facts(z, k) } }
+    terms[k] = zero
+}
+// Path elements: field (its name), constant index (0x80000000 | c), tracked index (0x40000000 | quantity), or unknown
+const ANY = 0xFFFFFFFF
+fn moving(x: u32) -> bool { return x >= 0x40000000 and x < 0x80000000 }
+const LEN_STEP = 22                        // S_LEN: writing an element does not change a length
+fn clash(a: u32, b: u32) -> bool {
+    if a == LEN_STEP or b == LEN_STEP { return a == b }
+    return a == b or a == ANY or b == ANY or moving(a) or moving(b)
+}
+// A write to this place: everything known about the quantities concerned is lost.
+fn forget(owner: u32, path: [3]u32, depth: 0..=3) {
+    epoch = wrap(epoch + 1)
+    for k in 1..term_hi {
+        if not terms[k].used or terms[k].owner != owner { continue }
+        var hit = true
+        for i in 0..min(depth, terms[k].depth) { if not clash(path[i], terms[k].path[i]) { hit = false } }
+        if hit {
+            drop_facts(0, k)
+            zone_type(0, k)
+            for j in 1..term_hi { if terms[j].used and terms[j].on == k { free_other(j) } }
+        }
+    }
+}
+// Bounds of a quantity in state z
+fn top_of(z: Zi, k: Tm) -> i128 {
+    if k >= TERMS { return 0x40000000000000000000000000000000 }
+    let v = zones[z].d[k][0]
+    return if v == INF { terms[k].hi } else { min(terms[k].hi, v) }
+}
+fn low_of(z: Zi, k: Tm) -> i128 {
+    if k >= TERMS { return -0x40000000000000000000000000000000 }
+    let v = zones[z].d[0][k]
+    return if v == INF { terms[k].lo } else { max(terms[k].lo, -v) }
+}
+fn gap(z: Zi, a: Tm, b: Tm) -> i64 {       // smallest known bound of a - b
+    if a >= TERMS or b >= TERMS { return INF }
+    if a == b { return 0 }
+    let v = zones[z].d[a][b]
+    let w_ = clamp(top_of(z, a), Whole) - clamp(low_of(z, b), Whole)
+    return min(v, lim(w_))
+}
+type Whole = -0x20000000000000000000000000000000..=0x20000000000000000000000000000000
+// Loop invariant: keeps of c only what `back` confirms. Returns true if c did not change.
+fn weaken_zone(c: Zi, back_: Zi, seed: Zi, relax: bool) -> bool {
+    if zones[back_].dead { return true }
+    var same = true
+    for i in 0..term_hi {
+        for j in 0..term_hi {
+            let was = zones[c].d[i][j]
+            let now_ = zones[back_].d[i][j]
+            if now_ <= was { continue }
+            same = false
+            var v: i64 = INF
+            if relax {
+                if now_ <= plus(was, 1) { v = plus(was, 1) }
+                let s = plus(zones[seed].d[i][j], 1)       // `while a < b`: try a <= b
+                if s != INF and s >= was and now_ <= s and not zones[seed].dead { v = min(v, s) }
+                if was <= 0 and now_ <= 0 { v = min(v, 0) }
+            }
+            zones[c].d[i][j] = v
+        }
+    }
+    if not same { for k in 1..term_hi { if terms[k].used { zone_type(c, k) } } }
+    return same
+}
